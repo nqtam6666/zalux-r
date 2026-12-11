@@ -414,6 +414,21 @@ fn push_recent_search(store: &mut AppStore, tid: String) {
     store.recent_searches.truncate(10);
 }
 
+/// Chỉ trả đúng các hội thoại người dùng thực sự đã tìm kiếm (`recent_ids`), không tự điền
+/// thêm hội thoại mới nhảy tin từ danh sách `all` vào mục "Tìm gần đây".
+fn resolve_recent_search_threads<'a>(
+    recent_ids: &[String],
+    all: &'a [api::Thread],
+) -> Vec<&'a api::Thread> {
+    let mut recents = Vec::new();
+    for rid in recent_ids {
+        if let Some(th) = all.iter().find(|x| &x.id == rid && !x.hidden) {
+            recents.push(th);
+        }
+    }
+    recents
+}
+
 fn is_four_digit_pin(q: &str) -> bool {
     q.len() == 4 && q.chars().all(|c| c.is_ascii_digit())
 }
@@ -1856,21 +1871,9 @@ impl SidebarView {
                 return scroll.into_any_element();
             }
 
-            // Tìm gần đây (ẩn hoàn toàn hội thoại ẩn chưa mở khoá).
-            let mut recents: Vec<&api::Thread> = Vec::new();
-            for rid in &recent_ids {
-                if let Some(th) = all.iter().find(|x| &x.id == rid && !x.hidden) {
-                    recents.push(th);
-                }
-            }
-            for th in all.iter().filter(|x| !x.hidden) {
-                if recents.len() >= 10 {
-                    break;
-                }
-                if !recents.iter().any(|r| r.id == th.id) {
-                    recents.push(th);
-                }
-            }
+            // Tìm gần đây: chỉ hiển thị các hội thoại người dùng thực sự từng tìm
+            // (ẩn hoàn toàn hội thoại ẩn chưa mở khoá, không tự chèn hội thoại vừa có tin mới).
+            let recents = resolve_recent_search_threads(&recent_ids, all);
 
             scroll = scroll.child(
                 div()
@@ -5748,5 +5751,28 @@ mod tests {
         d.text.clear();
         assert_eq!(format_draft_preview(&d, Lang::Vi), "[Ảnh]");
         assert_eq!(format_draft_preview(&d, Lang::En), "[Photo]");
+    }
+
+    #[test]
+    fn recent_search_threads_only_includes_actual_searches() {
+        let mut t1 = api::Thread::default();
+        t1.id = "u1".into();
+        t1.name = "Alice".into();
+        let mut t2 = api::Thread::default();
+        t2.id = "g1".into();
+        t2.name = "Active Group".into();
+        let mut hidden = api::Thread::default();
+        hidden.id = "h1".into();
+        hidden.name = "Secret".into();
+        hidden.hidden = true;
+
+        let all = vec![t1, t2, hidden];
+        // Chưa tìm gì -> danh sách Tìm gần đây phải rỗng, không tự lấy hội thoại đang có tin mới.
+        assert!(resolve_recent_search_threads(&[], &all).is_empty());
+
+        // Chỉ trả đúng hội thoại đã tìm và không bị ẩn.
+        let picked = resolve_recent_search_threads(&["u1".into(), "h1".into()], &all);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].id, "u1");
     }
 }
