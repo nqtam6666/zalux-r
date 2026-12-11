@@ -99,6 +99,8 @@ pub struct Thread {
     pub archived: bool,
     /// Tin cuối là do mình gửi (`"Bạn: ..."`).
     pub last_mine: bool,
+    /// Hội thoại đã từng có ít nhất 1 tin nhắn do mình gửi (tự thoát khỏi mục "Người lạ").
+    pub has_my_msg: bool,
     /// Tên người gửi tin cuối (nhóm: `"{Tên}: ..."`).
     pub last_sender: String,
     /// Các ID thẻ phân loại (`convlabel/get`) gắn cho hội thoại này.
@@ -871,6 +873,7 @@ pub fn threads_local_instant() -> Vec<Thread> {
                 hidden: r.hidden,
                 archived: false,
                 last_mine,
+                has_my_msg: last_mine,
                 last_sender,
                 label_ids: Vec::new(),
                 member: r.member_count,
@@ -4710,6 +4713,7 @@ fn thread_from_value(v: &Value, pin_ids: &[String], mute_ids: &[String]) -> Thre
         hidden: bool_of(v, "hidden"),
         archived: bool_of(v, "archived"),
         last_mine: bool_of(v, "lastMine"),
+        has_my_msg: bool_of(v, "hasMyMsg") || bool_of(v, "lastMine"),
         last_sender: str_of(v, "lastSender"),
         label_ids: Vec::new(),
         last_ts: num_of(v, "lastTs"),

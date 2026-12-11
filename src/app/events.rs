@@ -2088,6 +2088,9 @@ pub fn update_thread_from_message(
         for t in s.threads.iter_mut() {
             if t.id == tid {
                 found = true;
+                if m.mine {
+                    t.has_my_msg = true;
+                }
                 is_latest = m.ts >= t.last_ts;
                 if is_latest {
                     t.last_ts = m.ts;

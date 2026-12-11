@@ -862,13 +862,21 @@ impl AppCore {
             .filter(|id| !id.is_empty())
             .collect();
         let sender_meta = self.db.latest_sender_meta_batch(&meta_ids, &names);
+        let my_msg_threads = self.db.threads_with_my_messages();
         for t in out.iter_mut() {
             let id = t.get("id").and_then(|x| x.as_str()).unwrap_or("");
+            let mut has_my_msg = my_msg_threads.contains(id);
             if let Some((mine, sender)) = sender_meta.get(id) {
                 t["lastMine"] = json!(*mine);
+                if *mine {
+                    has_my_msg = true;
+                }
                 if !sender.is_empty() {
                     t["lastSender"] = json!(sender);
                 }
+            }
+            if has_my_msg {
+                t["hasMyMsg"] = json!(true);
             }
         }
         self.db.shrink_memory();

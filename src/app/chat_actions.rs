@@ -763,6 +763,9 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                         if t.avatar.trim().is_empty() && !prev.avatar.trim().is_empty() {
                             t.avatar = prev.avatar.clone();
                         }
+                        if prev.has_my_msg {
+                            t.has_my_msg = true;
+                        }
 
                         // Bảo vệ đơn điệu: nếu WS live vừa đẩy tin mới hơn bản chụp HTTP (`prev.last_ts > t.last_ts`),
                         // tuyệt đối không ghi đè lùi `last_ts`, `last`, `last_mine`, `last_sender`, `last_reaction` và `unread`!

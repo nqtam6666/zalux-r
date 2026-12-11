@@ -171,9 +171,19 @@ pub fn is_active_conversation(t: &api::Thread, active_id: Option<&str>) -> bool 
         || active_id.is_some_and(|aid| aid == t.id)
 }
 
-/// Hội thoại 1-1 từ người chưa có trong danh bạ (gom vào mục "Tin nhắn từ người lạ").
+/// Hội thoại 1-1 từ người chưa có trong danh bạ và mình CHƯA từng nhắn tin/trả lời
+/// (gom vào mục "Tin nhắn từ người lạ"). Khi mình đã gửi tin nhắn (`has_my_msg` / `last_mine`),
+/// hội thoại tự động rời khỏi "Người lạ" để hiển thị ở danh sách chính.
 pub fn is_stranger_thread(t: &api::Thread) -> bool {
-    !t.is_friend && !t.group && !t.oa && !t.cloud && !t.pinned && !t.archived && !t.hidden
+    !t.is_friend
+        && !t.has_my_msg
+        && !t.last_mine
+        && !t.group
+        && !t.oa
+        && !t.cloud
+        && !t.pinned
+        && !t.archived
+        && !t.hidden
 }
 
 /// Mục hiển thị trên danh sách hội thoại sidebar (hội thoại lẻ hoặc nhóm Tin nhắn từ người lạ).
@@ -5774,5 +5784,36 @@ mod tests {
         let picked = resolve_recent_search_threads(&["u1".into(), "h1".into()], &all);
         assert_eq!(picked.len(), 1);
         assert_eq!(picked[0].id, "u1");
+    }
+
+    #[test]
+    fn stranger_thread_exits_strangers_once_user_has_messaged() {
+        let incoming_only = api::Thread {
+            id: "s_in".into(),
+            is_friend: false,
+            last_mine: false,
+            has_my_msg: false,
+            ..Default::default()
+        };
+        assert!(is_stranger_thread(&incoming_only));
+
+        let replied_last_mine = api::Thread {
+            id: "s_mine".into(),
+            is_friend: false,
+            last_mine: true,
+            has_my_msg: false,
+            ..Default::default()
+        };
+        assert!(!is_stranger_thread(&replied_last_mine));
+
+        // Đã từng nhắn tin qua lại (dù tin cuối là của đối phương) -> không quay lại Người lạ.
+        let replied_earlier = api::Thread {
+            id: "s_hist".into(),
+            is_friend: false,
+            last_mine: false,
+            has_my_msg: true,
+            ..Default::default()
+        };
+        assert!(!is_stranger_thread(&replied_earlier));
     }
 }

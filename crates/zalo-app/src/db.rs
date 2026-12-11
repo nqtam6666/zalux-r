@@ -5473,6 +5473,28 @@ fn merge_call_content(old: &str, new: &str) -> String {
         .unwrap_or_default()
     }
 
+    /// Tập `thread_id` đã từng có ít nhất 1 tin nhắn do chính mình gửi (`direction = 'me'`, chưa vào thùng rác).
+    /// Dùng để đưa hội thoại với người lạ ra khỏi mục "Tin nhắn từ người lạ" ngay khi mình đã nhắn tin/trả lời.
+    pub fn threads_with_my_messages(&self) -> std::collections::HashSet<String> {
+        self.with_read(|conn| {
+            let mut out = std::collections::HashSet::new();
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT DISTINCT thread_id FROM messages WHERE direction = 'me' AND COALESCE(trashed, 0) = 0",
+            ) else {
+                return out;
+            };
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for tid in rows.flatten() {
+                    if !tid.is_empty() {
+                        out.insert(tid);
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default()
+    }
+
     /// Gộp cả preview lẫn sender_meta tin cuối theo lô trong ĐÚNG 1 lượt truy vấn SQLite
     /// (1 lần `all_deleted_msg_ids_by_thread` + 1 câu `LIMIT 25` mỗi hội thoại thay vì 2 lượt).
     pub fn latest_preview_and_sender_batch(
