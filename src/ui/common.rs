@@ -1970,9 +1970,13 @@ pub fn toast_banner(text: &str, error: bool, pal: Palette) -> AnyElement {
                 .border_color(border)
                 .shadow_lg()
                 .max_w(px(460.0))
+                .overflow_hidden()
                 .child(div().size(px(8.0)).rounded_full().bg(indicator).flex_shrink_0())
                 .child(
                     div()
+                        .min_w_0()
+                        .flex_1()
+                        .overflow_hidden()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.text)

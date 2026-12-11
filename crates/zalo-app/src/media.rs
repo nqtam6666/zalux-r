@@ -1444,8 +1444,17 @@ impl AppCore {
         let type_param = if is_group { "11" } else { "2" };
         let upload_id = upload_id(thread_id);
         let client_id = now_ms();
+        let ua = parts
+            .ctx
+            .user_agent
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(zalo_core::context::DEFAULT_USER_AGENT);
         let client = reqwest::Client::builder()
             .timeout(Duration::from_secs(120))
+            .http1_only()
+            .pool_idle_timeout(Duration::from_secs(15))
+            .user_agent(ua)
             .build()
             .map_err(|e| e.to_string())?;
         let mut last = json!({});
@@ -1478,23 +1487,42 @@ impl AppCore {
             );
             let boundary = format!("----ZaloLiteBoundary{}", nonce());
             let body = multipart_chunk(&boundary, "chunkContent", &file_name, chunk);
-            let resp = client
-                .post(&url)
-                .header("origin", "https://chat.zalo.me")
-                .header("referer", "https://chat.zalo.me/")
-                .header("cookie", &parts.cookies)
-                .header(
-                    "content-type",
-                    format!("multipart/form-data; boundary={boundary}"),
-                )
-                .body(body)
-                .send()
-                .await
-                .map_err(|e| format!("upload chunk: {e}"))?;
+            let mut resp_opt = None;
+            let mut last_err: Option<String> = None;
+            for attempt in 0..3u32 {
+                match client
+                    .post(&url)
+                    .header("origin", "https://chat.zalo.me")
+                    .header("referer", "https://chat.zalo.me/")
+                    .header("cookie", &parts.cookies)
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(body.clone())
+                    .send()
+                    .await
+                {
+                    Ok(r) => {
+                        resp_opt = Some(r);
+                        break;
+                    }
+                    Err(e) => {
+                        last_err = Some(format!("upload chunk: {}", e.without_url()));
+                        if attempt < 2 {
+                            tokio::time::sleep(Duration::from_millis(300 * (attempt as u64 + 1)))
+                                .await;
+                        }
+                    }
+                }
+            }
+            let resp = resp_opt.ok_or_else(|| {
+                last_err.unwrap_or_else(|| "upload chunk: lỗi kết nối".to_string())
+            })?;
             let v: Value = resp
                 .json()
                 .await
-                .map_err(|e| format!("upload chunk json: {e}"))?;
+                .map_err(|e| format!("upload chunk json: {}", e.without_url()))?;
             let decoded = zalo_core::api::pc_decode_envelope(&parts.secret, &v)
                 .map_err(|e| e.to_string())?;
             // Envelope giải ra còn bọc `data`; lấy phần trong cho đồng nhất.
