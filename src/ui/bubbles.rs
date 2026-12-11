@@ -110,10 +110,54 @@ pub struct QuoteInfo {
     pub owner: String,
     pub owner_id: String,
     pub msg: String,
+    pub thumb: String,
     pub msg_id: String,
     pub cli_id: String,
     pub cli_msg_type: i64,
     pub ts: i64,
+}
+
+fn is_zalo_internal_media_url(s: &str) -> bool {
+    let u = s.trim();
+    if !(u.starts_with("https://") || u.starts_with("http://")) || u.contains(char::is_whitespace) {
+        return false;
+    }
+    let low = u.to_ascii_lowercase();
+    let after = low
+        .strip_prefix("https://")
+        .or_else(|| low.strip_prefix("http://"))
+        .unwrap_or(&low);
+    let host = after.split('/').next().unwrap_or("");
+    host.starts_with("photo-stal")
+        || host.starts_with("f-stal")
+        || host.starts_with("file-stal")
+        || host.starts_with("video-stal")
+        || host.starts_with("zgif")
+        || host.ends_with(".dlfl.vn")
+        || host == "dlfl.vn"
+        || ((host.ends_with(".zdn.vn") || host.ends_with(".zadn.vn"))
+            && (low.contains("/photo")
+                || low.contains("/gr/")
+                || low.ends_with(".jpg")
+                || low.ends_with(".jpeg")
+                || low.ends_with(".png")
+                || low.ends_with(".webp")
+                || low.ends_with(".gif")
+                || low.ends_with(".jxl")
+                || low.ends_with(".mp4")))
+}
+
+fn fallback_label_for_zalo_media_url(u: &str) -> &'static str {
+    let low = u.to_ascii_lowercase();
+    if low.contains("file-stal") || low.contains("dlfl.vn") {
+        tr("[Tệp]", "[File]")
+    } else if low.contains("video-stal") || low.ends_with(".mp4") {
+        "[Video]"
+    } else if low.contains("zgif") || low.ends_with(".gif") {
+        "[GIF]"
+    } else {
+        tr("[Hình ảnh]", "[Photo]")
+    }
 }
 
 fn quote_fallback_label(cli_msg_type: i64) -> &'static str {
@@ -171,26 +215,51 @@ pub fn parse_quote(content: &Value) -> Option<QuoteInfo> {
         .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
         .unwrap_or(0);
     let mut msg = text(&["msg", "text", "message", "content", "partialQuote"]);
+    let mut thumb = text(&["thumb"]);
     if msg.is_empty() {
         msg = text(&["title", "description"]);
     }
-    if msg.is_empty() {
-        if let Some(att_str) = obj
-            .get("attach")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            if let Ok(att_v) = serde_json::from_str::<Value>(att_str.trim()) {
+    if let Some(att_str) = obj
+        .get("attach")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Ok(att_v) = serde_json::from_str::<Value>(att_str.trim()) {
+            if thumb.is_empty() {
+                thumb = att_v
+                    .get("thumb")
+                    .or_else(|| att_v.get("href"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| {
+                        let low = u.to_ascii_lowercase();
+                        !low.contains("dlfl.vn") && !low.contains("file-stal") && !low.ends_with(".mp4")
+                    })
+                    .unwrap_or("")
+                    .to_string();
+            }
+            if msg.is_empty() {
                 msg = att_v
                     .get("title")
                     .or_else(|| att_v.get("description"))
-                    .or_else(|| att_v.get("href"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim()
                     .to_string();
             }
         }
+    }
+    if is_zalo_internal_media_url(&msg) {
+        let raw_u = msg.clone();
+        if thumb.is_empty() && !raw_u.to_ascii_lowercase().contains("dlfl.vn") && !raw_u.to_ascii_lowercase().contains("file-stal") && !raw_u.to_ascii_lowercase().ends_with(".mp4") {
+            thumb = raw_u.clone();
+        }
+        let fb = quote_fallback_label(cli_msg_type);
+        msg = if !fb.is_empty() {
+            fb.to_string()
+        } else {
+            fallback_label_for_zalo_media_url(&raw_u).to_string()
+        };
     }
     if msg.is_empty() {
         let fb = quote_fallback_label(cli_msg_type);
@@ -207,13 +276,14 @@ pub fn parse_quote(content: &Value) -> Option<QuoteInfo> {
         Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
         _ => 0,
     };
-    if owner.is_empty() && msg.is_empty() && ts == 0 && msg_id.is_empty() && cli_id.is_empty() {
+    if owner.is_empty() && msg.is_empty() && ts == 0 && msg_id.is_empty() && cli_id.is_empty() && thumb.is_empty() {
         return None;
     }
     Some(QuoteInfo {
         owner,
         owner_id,
         msg,
+        thumb,
         msg_id,
         cli_id,
         cli_msg_type,
@@ -226,10 +296,23 @@ pub fn parse_quote(content: &Value) -> Option<QuoteInfo> {
 pub fn quote_of(m: &api::Message) -> Option<QuoteInfo> {
     if let Some(ref qm) = m.quote {
         let mut msg = qm.msg.trim().to_string();
+        let mut thumb = qm.thumb.trim().to_string();
         if (!qm.media_type.trim().is_empty() || msg.contains("qrCodeUrl"))
             && api::looks_like_raw_json(&msg)
         {
             msg.clear();
+        }
+        let mut media_url_fallback: Option<String> = None;
+        if is_zalo_internal_media_url(&msg) {
+            let raw_u = std::mem::take(&mut msg);
+            if thumb.is_empty()
+                && !raw_u.to_ascii_lowercase().contains("dlfl.vn")
+                && !raw_u.to_ascii_lowercase().contains("file-stal")
+                && !raw_u.to_ascii_lowercase().ends_with(".mp4")
+            {
+                thumb = raw_u.clone();
+            }
+            media_url_fallback = Some(raw_u);
         }
         let cli_msg_type = qm.media_type.trim().parse::<i64>().unwrap_or(0);
         if msg.is_empty() {
@@ -247,6 +330,8 @@ pub fn quote_of(m: &api::Message) -> Option<QuoteInfo> {
             };
             if !fb.is_empty() {
                 msg = fb.to_string();
+            } else if let Some(ref raw_u) = media_url_fallback {
+                msg = fallback_label_for_zalo_media_url(raw_u).to_string();
             }
         }
         if !qm.owner.is_empty()
@@ -255,12 +340,13 @@ pub fn quote_of(m: &api::Message) -> Option<QuoteInfo> {
             || qm.ts != 0
             || !qm.msg_id.is_empty()
             || !qm.cli_id.is_empty()
-            || !qm.thumb.is_empty()
+            || !thumb.is_empty()
         {
             return Some(QuoteInfo {
                 owner: qm.owner.clone(),
                 owner_id: qm.owner_id.clone(),
                 msg,
+                thumb,
                 msg_id: qm.msg_id.clone(),
                 cli_id: qm.cli_id.clone(),
                 cli_msg_type,
@@ -2516,9 +2602,43 @@ fn render_quote_block(
     let q_msg_id = q.msg_id;
     let q_cli_id = q.cli_id;
     let q_msg = q.msg;
+    let q_thumb = q.thumb;
     let q_ts = q.ts;
 
-    div()
+    let text_col = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(1.5))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.accent_fg)
+                .truncate()
+                .child(owner_display),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .child(render_inline_preview_text(
+                    store,
+                    &preview,
+                    12.0,
+                    pal.muted,
+                    FontWeight::NORMAL,
+                    cx,
+                )),
+        );
+
+    let mut box_el = div()
         .id(ElementId::Name(SharedString::from(format!("quote-{seed:x}"))))
         .w_full()
         .max_w(px(max_quote_w))
@@ -2571,35 +2691,16 @@ fn render_quote_block(
             );
         })
         .flex()
-        .flex_col()
-        .gap(px(1.5))
-        .child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(pal.accent_fg)
-                .truncate()
-                .child(owner_display),
-        )
-        .child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .child(render_inline_preview_text(
-                    store,
-                    &preview,
-                    12.0,
-                    pal.muted,
-                    FontWeight::NORMAL,
-                    cx,
-                )),
-        )
-        .into_any_element()
+        .items_center()
+        .gap(px(8.0));
+
+    if !q_thumb.is_empty() {
+        box_el = box_el.child(render_async_img(
+            store, &q_thumb, 128, 0, 34.0, 34.0, 6.0, pal, cx,
+        ));
+    }
+
+    box_el.child(text_col).into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -7059,5 +7160,20 @@ mod tests {
                 true,
             ))
         );
+    }
+
+    #[test]
+    fn quote_of_hides_raw_zalo_photo_cdn_url_and_uses_thumb() {
+        let m = api::Message {
+            quote: Some(api::QuoteMeta {
+                owner: "Kiên Văn Long".into(),
+                msg: "https://photo-stal-3.zdn.vn/gr/589841b657e1fdbfa4f0/2aOboRIm.jpg".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let q = quote_of(&m).expect("quote");
+        assert!(!q.msg.contains("photo-stal"), "raw CDN URL must not leak: {}", q.msg);
+        assert_eq!(q.thumb, "https://photo-stal-3.zdn.vn/gr/589841b657e1fdbfa4f0/2aOboRIm.jpg");
     }
 }
