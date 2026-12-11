@@ -1010,6 +1010,91 @@ pub fn recalled_orig_text(m: &api::Message) -> Option<String> {
     }
 }
 
+/// Trích ảnh/video gốc `(media_url, thumb_url, is_video)` từ `orig_content` của tin nhắn đã thu hồi
+/// để hiển thị trực tiếp ảnh gốc (và bấm phóng to Lightbox) khi người dùng bấm "Xem gốc".
+pub fn recalled_orig_media(m: &api::Message) -> Option<(String, String, bool)> {
+    if let Some(att) = m.attachment.as_ref() {
+        if matches!(att.kind.as_str(), "image" | "gif" | "video") {
+            let url = att.url.trim();
+            let thumb = att.thumb.trim();
+            let best_url = if !url.is_empty() { url } else { thumb };
+            let best_thumb = if !thumb.is_empty() { thumb } else { url };
+            if !best_url.is_empty() {
+                return Some((
+                    best_url.to_string(),
+                    best_thumb.to_string(),
+                    att.kind == "video",
+                ));
+            }
+        }
+    }
+    if m.raw.trim().is_empty() {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&m.raw).ok()?;
+    let orig_type = v.get("orig_type").and_then(|x| x.as_str()).unwrap_or("");
+    let extract = |cv: &Value| -> Option<(String, String, bool)> {
+        let href = cv.get("href").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
+        let thumb = cv.get("thumb").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
+        if href.is_empty() && thumb.is_empty() {
+            return None;
+        }
+        let is_file = orig_type == "share.file"
+            || orig_type == "chat.file"
+            || href.contains("dlfl.vn");
+        if is_file {
+            return None;
+        }
+        let is_video = orig_type == "chat.video.msg"
+            || href.to_ascii_lowercase().contains(".mp4")
+            || href.contains("video");
+        let is_photo = orig_type == "chat.photo"
+            || orig_type == "chat.gif"
+            || (!is_video && (href.contains("zdn.vn") || href.contains("zadn.vn") || !thumb.is_empty()));
+        if !is_video && !is_photo {
+            return None;
+        }
+        let hd = cv
+            .get("params")
+            .and_then(|p| p.as_str())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|pv| {
+                ["hd", "hdUrl", "oriUrl", "rawUrl"]
+                    .iter()
+                    .find_map(|k| {
+                        pv.get(*k)
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                            .map(str::to_string)
+                    })
+            })
+            .unwrap_or_default();
+        let media_url = if !is_video && !hd.is_empty() {
+            hd
+        } else if !href.is_empty() {
+            href.to_string()
+        } else {
+            thumb.to_string()
+        };
+        let media_thumb = if !thumb.is_empty() {
+            thumb.to_string()
+        } else {
+            media_url.clone()
+        };
+        Some((media_url, media_thumb, is_video))
+    };
+
+    if let Some(orig_content) = v.get("orig_content").and_then(|x| x.as_str()) {
+        if let Ok(ocv) = serde_json::from_str::<Value>(orig_content) {
+            if let Some(hit) = extract(&ocv) {
+                return Some(hit);
+            }
+        }
+    }
+    extract(&v)
+}
+
 /// Phân tích thẻ nhắc hẹn (`chat.ecard` / `chat.webcontent` template 11366/10709).
 pub fn reminder_of(m: &api::Message, lang: Lang) -> Option<ReminderDetailState> {
     let raw = m.raw.trim();
@@ -2755,6 +2840,7 @@ fn render_recalled_bubble(
     cx: &mut App,
 ) -> AnyElement {
     let orig = recalled_orig_text(msg);
+    let orig_media = recalled_orig_media(msg);
     let key = if !msg.id.is_empty() {
         msg.id.clone()
     } else {
@@ -2775,7 +2861,7 @@ fn render_recalled_bubble(
         .child(icon(IconKind::Refresh, 12.5, pal.faint))
         .child(t(lang, "Tin nhắn đã được thu hồi", "Message recalled"));
 
-    if orig.is_some() {
+    if orig.is_some() || orig_media.is_some() {
         let k = key.clone();
         let st = store.clone();
         let seed = hash_u64(&key);
@@ -2810,24 +2896,102 @@ fn render_recalled_bubble(
 
     let mut wrap = div().flex().flex_col().gap(px(4.0)).child(top);
     if is_open {
+        let mut orig_box = div()
+            .p(px(7.0))
+            .rounded(px(8.0))
+            .bg(pal.surface2)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
+        let mut has_body = false;
+
+        if let Some((media_url, thumb_url, is_video)) = orig_media {
+            let preview_w = (max_inner_w - 16.0).clamp(140.0, 220.0);
+            let preview_h = 156.0f32;
+            let st_lb = store.clone();
+            let u_open = media_url.clone();
+            let t_open = thumb_url.clone();
+            let seed = hash_u64(&format!("rec-media:{key}"));
+            let mut media_btn = div()
+                .id(ElementId::Name(SharedString::from(format!("rec-med-{seed:x}"))))
+                .relative()
+                .w(px(preview_w))
+                .h(px(preview_h))
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let item = LightboxItem::media(u_open.clone(), t_open.clone(), is_video);
+                    chat_actions::open_media_lightbox(st_lb.clone(), item, cx);
+                })
+                .child(render_async_img(
+                    store,
+                    &thumb_url,
+                    480,
+                    0,
+                    preview_w,
+                    preview_h,
+                    8.0,
+                    pal,
+                    cx,
+                ));
+            if is_video {
+                media_btn = media_btn.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .size(px(34.0))
+                                .rounded_full()
+                                .bg(hexa(0x000000, 0.56))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(IconKind::Play, 15.0, hex(0xffffff))),
+                        ),
+                );
+            }
+            orig_box = orig_box.child(media_btn);
+            has_body = true;
+        }
+
         if let Some(orig_txt) = orig {
-            wrap = wrap.child(
-                div()
-                    .p(px(7.0))
-                    .rounded(px(8.0))
-                    .bg(pal.surface2)
-                    .border_1()
-                    .border_color(pal.border)
-                    .child(render_bubble_rich_text(
-                        store,
-                        &orig_txt,
-                        (font_px - 1.0).max(12.0),
-                        (max_inner_w - 16.0).max(140.0),
-                        pal.text2,
-                        pal,
-                        cx,
-                    )),
-            );
+            let is_media_placeholder = has_body
+                && matches!(
+                    orig_txt.trim(),
+                    "[Ảnh]"
+                        | "[Hình ảnh]"
+                        | "[Ảnh đã thu hồi]"
+                        | "[Recalled photo]"
+                        | "[Video]"
+                        | "[Video đã thu hồi]"
+                        | "[Recalled video]"
+                        | "[GIF]"
+                );
+            if !is_media_placeholder {
+                orig_box = orig_box.child(render_bubble_rich_text(
+                    store,
+                    &orig_txt,
+                    (font_px - 1.0).max(12.0),
+                    (max_inner_w - 16.0).max(140.0),
+                    pal.text2,
+                    pal,
+                    cx,
+                ));
+                has_body = true;
+            }
+        }
+
+        if has_body {
+            wrap = wrap.child(orig_box);
         }
     }
     wrap.into_any_element()
@@ -6845,5 +7009,55 @@ mod tests {
             assert_eq!(voice_duration(&m), 5);
             assert_eq!(voice_duration_ms(&m), 4096);
         }
+    }
+
+    #[test]
+    fn recalled_orig_media_extracts_photo_and_video_from_orig_content() {
+        let orig_photo = serde_json::json!({
+            "href": "https://f-zalo.zdn.vn/normal.jpg",
+            "thumb": "https://f-zalo.zdn.vn/thumb.jpg",
+            "params": r#"{"hd":"https://f-zalo.zdn.vn/hd.jpg"}"#,
+        })
+        .to_string();
+        let m_photo = api::Message {
+            raw: serde_json::json!({
+                "orig_type": "chat.photo",
+                "orig_text": "[Ảnh]",
+                "orig_content": orig_photo,
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            recalled_orig_media(&m_photo),
+            Some((
+                "https://f-zalo.zdn.vn/hd.jpg".to_string(),
+                "https://f-zalo.zdn.vn/thumb.jpg".to_string(),
+                false,
+            ))
+        );
+
+        let orig_video = serde_json::json!({
+            "href": "https://f-zalo.zdn.vn/clip.mp4",
+            "thumb": "https://f-zalo.zdn.vn/clip_thumb.jpg",
+        })
+        .to_string();
+        let m_vid = api::Message {
+            raw: serde_json::json!({
+                "orig_type": "chat.video.msg",
+                "orig_text": "[Video]",
+                "orig_content": orig_video,
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            recalled_orig_media(&m_vid),
+            Some((
+                "https://f-zalo.zdn.vn/clip.mp4".to_string(),
+                "https://f-zalo.zdn.vn/clip_thumb.jpg".to_string(),
+                true,
+            ))
+        );
     }
 }
