@@ -284,6 +284,72 @@ pub fn build_sidebar_entries(
     entries
 }
 
+/// Đẩy các hội thoại đang có bản nháp (nhập chữ hoặc dán ảnh/tệp dở dang) lên đầu danh sách,
+/// sắp xếp theo thời gian chỉnh sửa nháp mới nhất giảm dần; giữ nguyên thứ tự tương đối của các mục còn lại.
+pub fn promote_draft_entries(
+    entries: &mut Vec<SidebarEntry>,
+    draft_timestamps: &HashMap<String, i64>,
+) {
+    if draft_timestamps.is_empty() || entries.len() <= 1 {
+        return;
+    }
+    let mut drafted: Vec<(i64, usize, SidebarEntry)> = Vec::new();
+    let mut rest: Vec<SidebarEntry> = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.drain(..).enumerate() {
+        let draft_ts = match &entry {
+            SidebarEntry::Thread(t) => draft_timestamps.get(&t.id).copied(),
+            SidebarEntry::StrangersGroup { .. } => None,
+        };
+        if let Some(ts) = draft_ts {
+            drafted.push((ts, idx, entry));
+        } else {
+            rest.push(entry);
+        }
+    }
+    if drafted.is_empty() {
+        *entries = rest;
+        return;
+    }
+    drafted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries.reserve(drafted.len() + rest.len());
+    entries.extend(drafted.into_iter().map(|(_, _, e)| e));
+    entries.extend(rest);
+}
+
+fn format_draft_preview(draft: &crate::app::ThreadDraft, lang: Lang) -> String {
+    let text = draft
+        .text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let att_count = draft.pending_attachments.len();
+    if att_count > 0 {
+        let all_images = draft.pending_attachments.iter().all(|a| a.is_image);
+        let tag = if all_images {
+            if att_count == 1 {
+                t(lang, "[Ảnh]", "[Photo]").to_string()
+            } else if lang.is_en() {
+                format!("[{att_count} photos]")
+            } else {
+                format!("[{att_count} ảnh]")
+            }
+        } else if att_count == 1 {
+            t(lang, "[Tệp]", "[File]").to_string()
+        } else if lang.is_en() {
+            format!("[{att_count} attachments]")
+        } else {
+            format!("[{att_count} ảnh/tệp]")
+        };
+        if text.is_empty() {
+            tag
+        } else {
+            format!("{tag} {text}")
+        }
+    } else {
+        text
+    }
+}
+
 fn resolve_label_colors(label_ids: &[i64], map: &HashMap<i64, String>) -> Vec<String> {
     label_ids
         .iter()
@@ -782,8 +848,15 @@ impl SidebarView {
             active_id,
             labels,
             all_threads,
+            draft_timestamps,
         ) = {
             let s = self.store.read(cx);
+            let draft_timestamps: HashMap<String, i64> = s
+                .thread_drafts
+                .iter()
+                .filter(|(_, d)| !d.is_empty())
+                .map(|(k, d)| (k.clone(), d.updated_at))
+                .collect();
             (
                 s.search.clone(),
                 s.search_open,
@@ -799,6 +872,7 @@ impl SidebarView {
                 s.active.clone(),
                 s.conv_labels.clone(),
                 s.threads.clone(),
+                draft_timestamps,
             )
         };
 
@@ -818,10 +892,14 @@ impl SidebarView {
             .collect();
 
         // Chuẩn Zalo gốc: hội thoại đã ẩn KHÔNG BAO GIỜ hiện trong danh sách sidebar,
-        // chỉ hiện hội thoại có hoạt động thực sự (ghim / chưa đọc / Cloud / có tin cuối / đang mở).
+        // chỉ hiện hội thoại có hoạt động thực sự (ghim / chưa đọc / Cloud / có tin cuối / đang mở / có nháp).
         let visible_pool: Vec<api::Thread> = all_threads
             .iter()
-            .filter(|th| !th.hidden && is_active_conversation(th, active_id.as_deref()))
+            .filter(|th| {
+                !th.hidden
+                    && (is_active_conversation(th, active_id.as_deref())
+                        || draft_timestamps.contains_key(&th.id))
+            })
             .cloned()
             .collect();
 
@@ -1422,7 +1500,7 @@ impl SidebarView {
         let body: AnyElement = if in_search_mode {
             self.render_search_results(q, search_scope, &all_threads, &label_color_map, pal, lang, cx)
         } else {
-            let entries = build_sidebar_entries(
+            let mut entries = build_sidebar_entries(
                 &visible_pool,
                 tab_other,
                 stranger_mode,
@@ -1430,6 +1508,7 @@ impl SidebarView {
                 only_groups,
                 active_label,
             );
+            promote_draft_entries(&mut entries, &draft_timestamps);
 
             let mut list_col = div().flex_1().min_h_0().w_full().flex().flex_col();
 
@@ -4630,27 +4709,54 @@ fn render_thread_row(
         );
     }
 
-    if let Some(ico) = preview_icon {
-        sub_row = sub_row.child(icon(ico, 12.0, pal.muted));
-    }
+    let active_draft = store
+        .read(cx)
+        .thread_drafts
+        .get(&thread.id)
+        .filter(|d| !d.is_empty())
+        .cloned();
 
-    let preview_full = if sender_prefix.is_empty() {
-        preview
+    if let Some(draft) = active_draft {
+        sub_row = sub_row.child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.danger)
+                .child(t(lang, "Chưa gửi:", "Draft:")),
+        );
+        let draft_preview = format_draft_preview(&draft, lang);
+        sub_row = sub_row.child(render_inline_preview_text(
+            store,
+            &draft_preview,
+            12.5,
+            pal.text2,
+            FontWeight::NORMAL,
+            cx,
+        ));
     } else {
-        format!("{sender_prefix}{preview}")
-    };
-    sub_row = sub_row.child(render_inline_preview_text(
-        store,
-        &preview_full,
-        12.5,
-        if has_unread { pal.text2 } else { pal.muted },
-        if has_unread {
-            FontWeight::MEDIUM
+        if let Some(ico) = preview_icon {
+            sub_row = sub_row.child(icon(ico, 12.0, pal.muted));
+        }
+
+        let preview_full = if sender_prefix.is_empty() {
+            preview
         } else {
-            FontWeight::NORMAL
-        },
-        cx,
-    ));
+            format!("{sender_prefix}{preview}")
+        };
+        sub_row = sub_row.child(render_inline_preview_text(
+            store,
+            &preview_full,
+            12.5,
+            if has_unread { pal.text2 } else { pal.muted },
+            if has_unread {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            },
+            cx,
+        ));
+    }
 
     if thread.muted {
         sub_row = sub_row.child(icon(IconKind::Mute, 12.0, pal.faint));
@@ -5567,5 +5673,80 @@ mod tests {
         assert!(!is_four_digit_pin("123"));
         assert!(!is_four_digit_pin("12345"));
         assert!(!is_four_digit_pin("12a4"));
+    }
+
+    #[test]
+    fn promote_draft_entries_moves_active_drafts_to_top_by_recency() {
+        let pinned = api::Thread {
+            id: "pinned".into(),
+            pinned: true,
+            last: "hello".into(),
+            last_ts: 100,
+            ..Default::default()
+        };
+        let newest = api::Thread {
+            id: "newest".into(),
+            is_friend: true,
+            last: "tin moi".into(),
+            last_ts: 900,
+            ..Default::default()
+        };
+        let older_a = api::Thread {
+            id: "g_ios".into(),
+            group: true,
+            last: "tin cu".into(),
+            last_ts: 300,
+            ..Default::default()
+        };
+        let older_b = api::Thread {
+            id: "g_music".into(),
+            group: true,
+            last: "nhac".into(),
+            last_ts: 200,
+            ..Default::default()
+        };
+
+        let mut entries = vec![
+            SidebarEntry::Thread(pinned.clone()),
+            SidebarEntry::Thread(newest.clone()),
+            SidebarEntry::Thread(older_a.clone()),
+            SidebarEntry::Thread(older_b.clone()),
+        ];
+
+        let mut drafts = HashMap::new();
+        drafts.insert("g_ios".to_string(), 1000);
+        drafts.insert("g_music".to_string(), 2000);
+        promote_draft_entries(&mut entries, &drafts);
+
+        assert_eq!(
+            entries,
+            vec![
+                SidebarEntry::Thread(older_b),
+                SidebarEntry::Thread(older_a),
+                SidebarEntry::Thread(pinned),
+                SidebarEntry::Thread(newest),
+            ]
+        );
+    }
+
+    #[test]
+    fn format_draft_preview_handles_text_and_pasted_images() {
+        let mut d = crate::app::ThreadDraft {
+            text: "  hello\nworld  ".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(format_draft_preview(&d, Lang::Vi), "hello world");
+
+        d.pending_attachments.push(crate::app::PendingAttachment {
+            path: "a.png".into(),
+            name: "a.png".into(),
+            preview_url: "a.png".into(),
+            is_image: true,
+        });
+        assert_eq!(format_draft_preview(&d, Lang::Vi), "[Ảnh] hello world");
+
+        d.text.clear();
+        assert_eq!(format_draft_preview(&d, Lang::Vi), "[Ảnh]");
+        assert_eq!(format_draft_preview(&d, Lang::En), "[Photo]");
     }
 }

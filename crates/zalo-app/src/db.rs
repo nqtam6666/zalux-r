@@ -6015,6 +6015,136 @@ fn merge_call_content(old: &str, new: &str) -> String {
         );
     }
 
+    /// Đánh dấu hội thoại đã đọc khi tin nhắn của chính mình (`mine == true`) đến qua WS,
+    /// NHƯNG chỉ xoá `unread` khi `msg_ts >= last_ts` (tức là tin mới nhất của hội thoại).
+    /// Nếu là tin cũ bị replay lại từ hàng đợi WS `cmd 510/511` (`msg_ts < last_ts`), chỉ
+    /// tịnh tiến `last_seen_ts` tới `msg_ts` mà không xoá badge chưa đọc của tin mới hơn.
+    pub fn mark_thread_read_if_latest(&self, id: &str, msg_ts: i64) -> bool {
+        let id = id.trim();
+        if id.is_empty() || id == "0" {
+            return false;
+        }
+        let Ok(conn) = self.lock() else { return false };
+        let now = now_seconds();
+        let now_ms = now * 1000;
+        let existing_last_ts: Option<i64> = conn
+            .prepare_cached("SELECT COALESCE(last_ts, 0) FROM conversations WHERE id = ?1")
+            .and_then(|mut st| st.query_row(rusqlite::params![id], |r| r.get::<_, i64>(0)))
+            .ok();
+        if let Some(last_ts) = existing_last_ts {
+            if msg_ts > 0 && last_ts > msg_ts {
+                let _ = conn.execute(
+                    "UPDATE conversations SET
+                        last_seen_ts = MAX(COALESCE(last_seen_ts, 0), ?2),
+                        updated_at = ?3
+                     WHERE id = ?1",
+                    rusqlite::params![id, msg_ts, now],
+                );
+                return false;
+            }
+        }
+        let _ = conn.execute(
+            "INSERT INTO conversations (id, updated_at) VALUES (?1, ?2)
+             ON CONFLICT(id) DO NOTHING",
+            rusqlite::params![id, now],
+        );
+        let eff_ts = if msg_ts > 0 { msg_ts } else { now_ms };
+        let _ = conn.execute(
+            "UPDATE conversations SET
+                unread = 0,
+                last_seen_ts = MAX(COALESCE(last_seen_ts, 0), CASE WHEN last_ts > 0 THEN last_ts ELSE ?3 END),
+                last_seen_msg_id = CASE WHEN trim(last_msg_id) != ''
+                                        THEN last_msg_id ELSE last_seen_msg_id END,
+                updated_at = ?2
+             WHERE id = ?1",
+            rusqlite::params![id, now, eff_ts],
+        );
+        true
+    }
+
+    /// Áp dụng mốc đã đọc từ server (`clearUnreads[]` trong WS `cmd 504/524` hoặc `510/511`).
+    /// Trả `true` khi mốc đọc bao phủ tới tin mới nhất hiện có (đã xoá `unread = 0` và UI
+    /// nên phát `clear_unread`); trả `false` khi mốc `last_msg_id` cũ hơn tin mới nhất trong
+    /// hội thoại (không xoá badge chưa đọc của các tin đến sau mốc đó).
+    pub fn apply_read_watermark(&self, id: &str, last_msg_id: &str) -> bool {
+        let id = id.trim();
+        if id.is_empty() || id == "0" {
+            return false;
+        }
+        let wm_id = last_msg_id.trim();
+        let wm_num = wm_id.parse::<i64>().ok().filter(|&n| n > 0).unwrap_or(0);
+        let Ok(conn) = self.lock() else { return false };
+        let now = now_seconds();
+        let now_ms = now * 1000;
+
+        let wm_ts: Option<i64> = if !wm_id.is_empty() && wm_id != "0" {
+            conn.prepare_cached(
+                "SELECT ts FROM messages WHERE msg_id = ?1 AND thread_id = ?2 LIMIT 1",
+            )
+            .and_then(|mut st| st.query_row(rusqlite::params![wm_id, id], |r| r.get::<_, i64>(0)))
+            .ok()
+        } else {
+            None
+        };
+
+        let existing: Option<(i64, String)> = conn
+            .prepare_cached(
+                "SELECT COALESCE(last_ts, 0), COALESCE(last_msg_id, '')
+                 FROM conversations WHERE id = ?1",
+            )
+            .and_then(|mut st| {
+                st.query_row(rusqlite::params![id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+            })
+            .ok();
+
+        if let Some((last_ts, last_mid_db)) = existing {
+            let last_num = last_mid_db
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|&n| n > 0)
+                .unwrap_or(0);
+            let stale_by_id = wm_num > 0 && last_num > 0 && wm_num < last_num;
+            let stale_by_ts = wm_ts.is_some_and(|t| last_ts > 0 && t < last_ts);
+            if stale_by_id || stale_by_ts {
+                if let Some(t) = wm_ts.filter(|&t| t > 0) {
+                    let _ = conn.execute(
+                        "UPDATE conversations SET
+                            last_seen_ts = MAX(COALESCE(last_seen_ts, 0), ?2),
+                            updated_at = ?3
+                         WHERE id = ?1",
+                        rusqlite::params![id, t, now],
+                    );
+                }
+                return false;
+            }
+        } else {
+            let _ = conn.execute(
+                "INSERT INTO conversations (id, updated_at) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO NOTHING",
+                rusqlite::params![id, now],
+            );
+        }
+
+        let fallback_ts = wm_ts.filter(|&t| t > 0).unwrap_or(now_ms);
+        let _ = conn.execute(
+            "UPDATE conversations SET
+                unread = 0,
+                last_seen_ts = MAX(COALESCE(last_seen_ts, 0), CASE WHEN last_ts > 0 THEN last_ts ELSE ?3 END),
+                last_seen_msg_id = CASE
+                    WHEN trim(?4) != '' AND trim(?4) != '0' THEN ?4
+                    WHEN trim(last_msg_id) != '' THEN last_msg_id
+                    ELSE last_seen_msg_id
+                END,
+                updated_at = ?2
+             WHERE id = ?1",
+            rusqlite::params![id, now, fallback_ts, wm_id],
+        );
+        true
+    }
+
     /// Thông tin tin nhắn gần nhất để đóng gói `msgInfos` gửi `/api/message|group/seenv2`
     /// & `deliveredv2` chuẩn Zalo: `(msg_id, cli_msg_id, sender, msg_type, ts)`.
     /// Tra ngược `uid` số từ tên hiển thị trong `user_names` (hỗ trợ `mark_seen` nhóm khi

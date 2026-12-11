@@ -31,6 +31,24 @@ pub struct PendingAttachment {
     pub is_image: bool,
 }
 
+/// Trạng thái soạn tin dở dang lưu riêng cho từng hội thoại (văn bản, ảnh/tệp dán sẵn, định dạng, trả lời).
+#[derive(Clone, Debug, Default)]
+pub struct ThreadDraft {
+    pub text: String,
+    pub pending_attachments: Vec<PendingAttachment>,
+    pub composer_fmt: ComposerFmt,
+    pub rich_styles_json: Option<Value>,
+    pub reply_to: Option<api::Message>,
+    /// Dấu thời gian chỉnh sửa bản nháp gần nhất (ms) để đẩy hội thoại đang thao tác dở lên đầu danh sách.
+    pub updated_at: i64,
+}
+
+impl ThreadDraft {
+    pub fn is_empty(&self) -> bool {
+        self.text.trim().is_empty() && self.pending_attachments.is_empty()
+    }
+}
+
 /// Tập thuộc tính định dạng ký tự dùng cho từng vùng chọn (`RichSpan`) hoặc kiểu đang gõ.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RichTextStyle {

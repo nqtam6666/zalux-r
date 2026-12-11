@@ -617,6 +617,35 @@ pub fn request_image_for_store(
     None
 }
 
+pub fn request_avatar_image_for_store(
+    store: &Entity<AppStore>,
+    src: &str,
+    width_hint: u32,
+    cx: &mut App,
+) -> Option<Arc<RenderImage>> {
+    let src = src.trim();
+    if src.is_empty() {
+        return None;
+    }
+    if let Some(hit) = media_cache::get_cached_avatar(src, width_hint) {
+        return Some(hit);
+    }
+    let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+    if let Some(hit) = media_cache::request_avatar_image(src.to_string(), width_hint, move |key| {
+        let _ = tx.send(key);
+    }) {
+        return Some(hit);
+    }
+    let store_c = store.clone();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        if let Ok(key) = rx.await {
+            schedule_media_notify(&store_c, key, cx);
+        }
+    })
+    .detach();
+    None
+}
+
 /// Tải bất đồng bộ ô emoji Zalo (`pos` dạng `"12.00% 45.00%"`) kèm coalesce `media_cache_rev`.
 pub fn request_emoji_for_store(
     store: &Entity<AppStore>,
@@ -844,10 +873,11 @@ pub fn render_avatar(
 ) -> AnyElement {
     let clean_url = url.trim();
     let usable_url = !clean_url.is_empty() && !clean_url.ends_with("/default");
-    // Thống nhất 1 bucket duy nhất (128px @2x cho mọi avatar 24..64px) -> 100% cache hit giữa
-    // Rail, Sidebar, Header, Bong bóng, Danh bạ & Group Stack, triệt tiêu nhấp nháy (flicker).
+    // Thống nhất 1 bucket duy nhất (128px @2x cho mọi avatar 24..64px) và cắt vuông 1:1 ở giữa
+    // -> 100% cache hit giữa Rail, Sidebar, Header, Bong bóng, Danh bạ & Group Stack,
+    // đồng thời đảm bảo `rounded_full()` trong GPUI luôn tròn đều với mọi ảnh không vuông.
     let loaded = if usable_url {
-        request_image_for_store(store, clean_url, 128, 0, cx)
+        request_avatar_image_for_store(store, clean_url, 128, cx)
     } else {
         None
     };

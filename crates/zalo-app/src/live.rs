@@ -1407,9 +1407,10 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 }
             }
             if mine {
-                // Tin trả lời đồng bộ từ thiết bị khác của chính mình: TUYỆT ĐỐI không tăng unread
-                // và xoá luôn số chưa đọc cục bộ trên hội thoại đó.
-                core.db.mark_thread_read(&thread);
+                // Tin trả lời đồng bộ từ thiết bị khác của chính mình: TUYỆT ĐỐI không tăng unread,
+                // nhưng chỉ xoá số chưa đọc cục bộ khi tin này là tin mới nhất (`ts >= last_ts`),
+                // tránh replay `cmd 510/511` đẩy lại tin cũ của mình làm xoá unread của tin mới hơn.
+                core.db.mark_thread_read_if_latest(&thread, ts);
             }
             if !inserted {
                 continue;
@@ -1477,15 +1478,16 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 continue;
             }
             let last_msg_id = id_str(cu.get("lastMsgId").or_else(|| cu.get("msgId")));
-            core.db.mark_thread_read(&tid);
-            core.emit(
-                "chat-event",
-                json!({
-                    "type": "clear_unread",
-                    "thread_id": tid,
-                    "last_msg_id": last_msg_id,
-                }),
-            );
+            if core.db.apply_read_watermark(&tid, &last_msg_id) {
+                core.emit(
+                    "chat-event",
+                    json!({
+                        "type": "clear_unread",
+                        "thread_id": tid,
+                        "last_msg_id": last_msg_id,
+                    }),
+                );
+            }
         }
     }
     let now_ts = std::time::SystemTime::now()
@@ -2238,6 +2240,127 @@ mod tests {
         assert_eq!(ev["type"], "clear_unread");
         assert_eq!(ev["thread_id"], "friend9");
         assert_eq!(ev["last_msg_id"], "88001");
+    }
+
+    #[test]
+    fn stale_clear_unreads_watermark_does_not_wipe_newer_unread_messages() {
+        let (core, mut rx, _dir) = core_with_events();
+        // Hội thoại khác có 2 tin chưa đọc (msgId 90002, 90003).
+        for (mid, ts, txt) in [("90002", 20_000i64, "Tin 1"), ("90003", 30_000i64, "Tin 2")] {
+            let msg = json!({
+                "cmd": 501,
+                "subCmd": 0,
+                "data": {
+                    "msgs": [{
+                        "uidFrom": "friend_other",
+                        "idTo": "me1",
+                        "dName": "Bạn khác",
+                        "msgId": mid,
+                        "cliMsgId": format!("c_{mid}"),
+                        "ts": ts,
+                        "msgType": "webchat",
+                        "content": txt
+                    }]
+                }
+            });
+            dispatch_chat(&core, "me1", &msg);
+        }
+        while rx.try_recv().is_ok() {}
+        assert_eq!(
+            core.db.conversations().into_iter().find(|c| c.id == "friend_other").unwrap().unread,
+            2
+        );
+
+        // Server đẩy clearUnreads với mốc cũ 90001 (< 90003): KHÔNG được xoá unread và KHÔNG phát clear_unread.
+        let stale = json!({
+            "cmd": 510,
+            "subCmd": 1,
+            "data": {
+                "clearUnreads": [
+                    {"idTo": "friend_other", "lastMsgId": "90001"}
+                ]
+            }
+        });
+        dispatch_chat(&core, "me1", &stale);
+        assert!(
+            rx.try_recv().is_err(),
+            "clearUnreads mốc cũ không được phát sự kiện clear_unread"
+        );
+        assert_eq!(
+            core.db.conversations().into_iter().find(|c| c.id == "friend_other").unwrap().unread,
+            2,
+            "clearUnreads mốc cũ không được xoá badge chưa đọc"
+        );
+
+        // Khi mốc đọc thực sự đạt tới tin mới nhất (90003): PHẢI xoá unread và phát clear_unread.
+        let fresh = json!({
+            "cmd": 504,
+            "subCmd": 0,
+            "data": {
+                "clearUnreads": [
+                    {"idTo": "friend_other", "lastMsgId": "90003"}
+                ]
+            }
+        });
+        dispatch_chat(&core, "me1", &fresh);
+        let (_, ev) = rx.try_recv().expect("clear_unread khi mốc >= last_msg_id");
+        assert_eq!(ev["type"], "clear_unread");
+        assert_eq!(ev["thread_id"], "friend_other");
+        assert_eq!(
+            core.db.conversations().into_iter().find(|c| c.id == "friend_other").unwrap().unread,
+            0
+        );
+    }
+
+    #[test]
+    fn replayed_old_own_message_does_not_clear_newer_unread() {
+        let (core, mut rx, _dir) = core_with_events();
+        // Hội thoại có tin mới của đối phương ở ts = 50_000 -> unread = 1.
+        let incoming = json!({
+            "cmd": 501,
+            "subCmd": 0,
+            "data": {
+                "msgs": [{
+                    "uidFrom": "friend_replay",
+                    "idTo": "me1",
+                    "dName": "Bạn",
+                    "msgId": "91005",
+                    "cliMsgId": "c_91005",
+                    "ts": 50_000,
+                    "msgType": "webchat",
+                    "content": "Tin mới chưa đọc"
+                }]
+            }
+        });
+        dispatch_chat(&core, "me1", &incoming);
+        while rx.try_recv().is_ok() {}
+        assert_eq!(
+            core.db.conversations().into_iter().find(|c| c.id == "friend_replay").unwrap().unread,
+            1
+        );
+
+        // WS cmd 510 replay lại tin cũ của chính mình ở ts = 10_000 (< 50_000).
+        let old_mine = json!({
+            "cmd": 510,
+            "subCmd": 1,
+            "data": {
+                "msgs": [{
+                    "uidFrom": "me1",
+                    "idTo": "friend_replay",
+                    "msgId": "91001",
+                    "cliMsgId": "c_91001",
+                    "ts": 10_000,
+                    "msgType": "webchat",
+                    "content": "Tin cũ của tôi"
+                }]
+            }
+        });
+        dispatch_chat(&core, "me1", &old_mine);
+        assert_eq!(
+            core.db.conversations().into_iter().find(|c| c.id == "friend_replay").unwrap().unread,
+            1,
+            "replay tin cũ của mình không được xoá unread của tin đối phương mới hơn"
+        );
     }
 
     #[test]

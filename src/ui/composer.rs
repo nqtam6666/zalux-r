@@ -822,7 +822,7 @@ impl ComposerView {
             window,
             move |this, input, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
-                    if this.suppress_change {
+                    if this.suppress_change || store_in.read(cx).is_active_group_send_locked() {
                         return;
                     }
                     let is_composing = input.read(cx).is_composing();
@@ -846,15 +846,18 @@ impl ComposerView {
                     }
 
                     // Đồng bộ `store.draft` & `rich_styles_json` (giữ nguyên định dạng từng vùng chữ cũ).
-                    // KHÔNG gọi `cx.notify()` trên `AppStore` toàn cục (không có view nào ngoài ComposerView
-                    // vẽ `s.draft`) để tránh vẽ lại toàn bộ Sidebar + ChatPane + Info trên từng phím gõ!
-                    let (picker_open, pick_tab, emo_sugg) = store_in.update(cx, |s, _cx| {
+                    // Chỉ gọi `cx.notify()` trên `AppStore` toàn cục khi hội thoại vừa có nháp mới / vừa xoá hết nháp
+                    // / vừa đổi vị trí lên đầu sidebar để giữ tốc độ gõ 120Hz.
+                    let (picker_open, pick_tab, emo_sugg) = store_in.update(cx, |s, cx| {
                         let prev = std::mem::replace(&mut s.draft, val.clone());
                         s.composer_fmt.sync_text_edit(&prev, &s.draft);
                         if s.composer_fmt_open || s.composer_fmt.has_any() {
                             s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
                         } else {
                             s.rich_styles_json = None;
+                        }
+                        if s.sync_active_draft(chat_actions::now_ms()) {
+                            cx.notify();
                         }
                         let emo_sugg = if val.contains(':') {
                             compute_emoji_suggestions(&val, &s.emoji_entries)
@@ -887,6 +890,9 @@ impl ComposerView {
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, shift } => {
+                    if store_in.read(cx).is_active_group_send_locked() {
+                        return;
+                    }
                     let is_composing = input.read(cx).is_composing();
                     if is_composing {
                         return;
@@ -923,6 +929,9 @@ impl ComposerView {
             window,
             move |this, store, ev: &AppEvent, window, cx| match ev {
                 AppEvent::ComposerInsertText(text) => {
+                    if store.read(cx).is_active_group_send_locked() {
+                        return;
+                    }
                     let ins = text.clone();
                     this.suppress_change = true;
                     let updated = this.draft_input.update(cx, |s, cx| {
@@ -938,6 +947,7 @@ impl ComposerView {
                         if s.composer_fmt_open || s.composer_fmt.has_any() {
                             s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
                         }
+                        s.sync_active_draft(chat_actions::now_ms());
                         cx.notify();
                     });
                     sync_editor_decorations(store, &this.draft_input, cx);
@@ -968,7 +978,9 @@ impl ComposerView {
                     cx.notify();
                 }
                 AppEvent::FocusComposer => {
-                    this.focus_draft(window, cx);
+                    if !store.read(cx).is_active_group_send_locked() {
+                        this.focus_draft(window, cx);
+                    }
                 }
                 _ => {}
             },
@@ -1041,6 +1053,9 @@ impl ComposerView {
 
     /// Đưa con trỏ nhập liệu vào ô soạn tin (gọi khi bấm Trả lời, chọn hội thoại, v.v.).
     pub fn focus_draft(&self, window: &mut Window, cx: &mut App) {
+        if self.store.read(cx).is_active_group_send_locked() {
+            return;
+        }
         self.draft_input.update(cx, |s, cx| s.focus(window, cx));
     }
 
@@ -1159,6 +1174,7 @@ impl ComposerView {
             } else {
                 s.rich_styles_json = None;
             }
+            s.sync_active_draft(chat_actions::now_ms());
             cx.notify();
         });
         sync_editor_decorations(&self.store, &self.draft_input, cx);
@@ -1193,6 +1209,7 @@ impl ComposerView {
             let (updated, nsel) = s.composer_fmt.toggle_line_list_in_text(&cur, sel, mode);
             s.draft = updated.clone();
             s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
+            s.sync_active_draft(chat_actions::now_ms());
             cx.notify();
             (updated, nsel)
         });
@@ -2284,6 +2301,7 @@ impl ComposerView {
                                 let prev = std::mem::replace(&mut s.draft, updated);
                                 s.composer_fmt.sync_text_edit(&prev, &s.draft);
                                 s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
+                                s.sync_active_draft(chat_actions::now_ms());
                                 cx.notify();
                             });
                             sync_editor_decorations(&this.store, &this.draft_input, cx);
@@ -2544,6 +2562,7 @@ impl Render for ComposerView {
             fmt,
             send_on_enter,
             is_group,
+            send_locked,
             group_members,
             reply_to,
         ) = {
@@ -2561,12 +2580,55 @@ impl Render for ComposerView {
                 s.composer_fmt.clone(),
                 s.shell_settings.send_on_enter,
                 grp,
+                s.is_active_group_send_locked(),
                 s.group_info.members.clone(),
                 s.reply_to.clone(),
             )
         };
 
         let pal = palette(&theme_name);
+
+        if send_locked {
+            return div()
+                .id("composer-locked-wrap")
+                .w_full()
+                .flex()
+                .flex_col()
+                .flex_shrink_0()
+                .px(px(16.0))
+                .pt(px(4.0))
+                .pb(px(12.0))
+                .bg(pal.chat_bg)
+                .child(
+                    div()
+                        .id("composer-locked-banner")
+                        .w_full()
+                        .min_h(px(48.0))
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .rounded(px(16.0))
+                        .bg(pal.composer_bg)
+                        .border_1()
+                        .border_color(pal.border_strong)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(8.0))
+                        .child(icon(IconKind::Lock, 15.0, pal.muted))
+                        .child(
+                            div()
+                                .text_size(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.muted)
+                                .child(t(
+                                    lang,
+                                    "Chỉ trưởng/phó nhóm được gửi tin nhắn vào nhóm này",
+                                    "Only group owners and admins can send messages in this group",
+                                )),
+                        ),
+                )
+                .into_any_element();
+        }
         let can_send = !draft.trim().is_empty() || !pending_att.is_empty();
 
         let mention_ctx = compute_mention_candidates(&draft, is_group, &group_members);
@@ -2827,6 +2889,7 @@ impl Render for ComposerView {
                             let res = s.composer_fmt.insert_rich_paste(&old_text, sel, &rich_paste);
                             s.draft = res.0.clone();
                             s.rich_styles_json = s.composer_fmt.to_zalo_styles_json(&s.draft);
+                            s.sync_active_draft(chat_actions::now_ms());
                             cx.notify();
                             res
                         });

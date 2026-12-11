@@ -1448,7 +1448,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 });
             }
 
-            update_thread_from_message(store, &tid, &m, active, cx);
+            let is_latest_in_thread = update_thread_from_message(store, &tid, &m, active, cx);
 
             // Desktop notification + âm báo: bỏ qua tin của chính mình và hội thoại tắt thông báo.
             if !m.mine {
@@ -1507,6 +1507,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 }
             }
 
+            let is_sys_msg = crate::ui::rows::is_system(&m);
             if active {
                 store.update(cx, |s, cx| {
                     let is_call_msg = m.kind == "chat.recommended"
@@ -1599,12 +1600,59 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     let _ = api::mark_seen(&tid2).await;
                     api::clear_unread_local(&tid2).await;
                 });
-            } else if m.mine {
+
+                // Khi có tin nhắn hệ thống/sự kiện nhóm (vd trưởng/phó nhóm bật hoặc tắt khoá gửi tin nhắn),
+                // tự động đồng bộ lại `group_info` ở nền để composer cập nhật quyền nhập tin nhắn tức thì.
+                if is_sys_msg {
+                    let (sess_gen, is_group) = {
+                        let s = store.read(cx);
+                        (
+                            s.session_gen,
+                            s.active_thread().map(|t| t.group).unwrap_or(false),
+                        )
+                    };
+                    if is_group {
+                        let store_g = store.clone();
+                        let gtid = tid.clone();
+                        cx.spawn(async move |cx: &mut AsyncApp| {
+                            let gtid_bg = gtid.clone();
+                            let Ok(mut g) =
+                                spawn_bg(async move { api::group_info(&gtid_bg).await }).await
+                            else {
+                                return;
+                            };
+                            let has_data =
+                                !g.id.is_empty() || !g.members.is_empty() || g.total > 0;
+                            if !has_data {
+                                return;
+                            }
+                            store_g.update(cx, |s, cx| {
+                                if !s.logged_in || s.session_gen != sess_gen {
+                                    return;
+                                }
+                                if g.members.is_empty() {
+                                    if let Some(prev) = s.group_info_cache.get(&gtid) {
+                                        if !prev.members.is_empty() {
+                                            g.members = prev.members.clone();
+                                        }
+                                    }
+                                }
+                                s.cache_group_info(gtid.clone(), g.clone());
+                                if s.active.as_deref() == Some(gtid.as_str()) {
+                                    s.set_group_info(g);
+                                    cx.notify();
+                                }
+                            });
+                        })
+                        .detach();
+                    }
+                }
+            } else if m.mine && is_latest_in_thread {
                 let tid2 = tid.clone();
                 spawn_bg(async move {
                     api::clear_unread_local(&tid2).await;
                 });
-            } else {
+            } else if !m.mine {
                 let tid2 = tid.clone();
                 spawn_bg(async move {
                     api::mark_delivered_bg(&tid2).await;
@@ -2033,13 +2081,15 @@ pub fn update_thread_from_message(
     m: &api::Message,
     active: bool,
     cx: &mut App,
-) {
-    let found = store.update(cx, |s, cx| {
+) -> bool {
+    let (found, is_latest) = store.update(cx, |s, cx| {
         let mut found = false;
+        let mut is_latest = true;
         for t in s.threads.iter_mut() {
             if t.id == tid {
                 found = true;
-                if m.ts >= t.last_ts {
+                is_latest = m.ts >= t.last_ts;
+                if is_latest {
                     t.last_ts = m.ts;
                     t.last = api::preview_text(m);
                     t.last_mine = m.mine;
@@ -2055,10 +2105,10 @@ pub fn update_thread_from_message(
                     t.presence = "online".to_string();
                     api::note_friend_presence(tid, Some("online".to_string()));
                 }
-                if active || m.mine {
+                if active || (m.mine && is_latest) {
                     t.unread = 0;
                     t.last_reaction = None;
-                } else {
+                } else if !m.mine {
                     t.unread += 1;
                 }
             }
@@ -2068,11 +2118,12 @@ pub fn update_thread_from_message(
             s.sync_unread_badge();
             cx.notify();
         }
-        found
+        (found, is_latest)
     });
     if !found {
         chat_actions::load_threads(store.clone(), cx);
     }
+    is_latest
 }
 
 // ---------------------------------------------------------------------------

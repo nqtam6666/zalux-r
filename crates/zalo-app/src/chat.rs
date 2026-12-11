@@ -4716,12 +4716,21 @@ impl AppCore {
         .map_err(|e| e.to_string())?;
         let uid = ctx.uid.clone().unwrap_or_default();
         let mut out = normalize_own_profile(&raw, &uid);
-        // Best-effort nâng avatar cá nhân sang ảnh gốc nét cao từ `/api/social/profile/avatar`.
+        // Lưu ảnh gốc nét cao từ `/api/social/profile/avatar` vào `full_avatar` (dùng khi bấm phóng to),
+        // giữ nguyên `avatar` vuông đã cắt chuẩn của Zalo (`s240-ava-talk`) để hiển thị đúng khung tròn;
+        // chỉ dùng `full_avatar` làm fallback nếu `me-v2` chưa trả `avatar`.
         if !uid.is_empty() {
             if let Ok(full_av) = self.full_avatar_url(&uid).await {
                 if !full_av.is_empty() {
                     if let Some(obj) = out.as_object_mut() {
-                        obj.insert("avatar".into(), Value::String(full_av));
+                        let has_cropped = obj
+                            .get("avatar")
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|s| !s.trim().is_empty() && !s.trim().ends_with("/default"));
+                        if !has_cropped {
+                            obj.insert("avatar".into(), Value::String(full_av.clone()));
+                        }
+                        obj.insert("full_avatar".into(), Value::String(full_av));
                     }
                 }
             }
@@ -5273,11 +5282,19 @@ impl AppCore {
         if let Ok(extra) = self.profile_extra(uid).await {
             merge_profile_extra(&mut prof, &extra);
         }
-        // Best-effort nâng avatar lên độ phân giải gốc (`full_avatar`) để khi mở hồ sơ / click phóng to sắc nét.
+        // Lưu ảnh gốc (`full_avatar`) riêng cho Lightbox phóng to, giữ nguyên `avatar` vuông đã cắt
+        // của Zalo (`getprofiles/v2`) cho vòng tròn đại diện; chỉ fallback sang `full_avatar` khi thiếu.
         if let Ok(full_av) = self.full_avatar_url(uid).await {
             if !full_av.is_empty() {
                 if let Some(obj) = prof.as_object_mut() {
-                    obj.insert("avatar".into(), Value::String(full_av));
+                    let has_cropped = obj
+                        .get("avatar")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| !s.trim().is_empty() && !s.trim().ends_with("/default"));
+                    if !has_cropped {
+                        obj.insert("avatar".into(), Value::String(full_av.clone()));
+                    }
+                    obj.insert("full_avatar".into(), Value::String(full_av));
                 }
             }
         }

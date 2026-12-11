@@ -995,17 +995,9 @@ pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Mở khung chat với 1 thread/uid (từ Danh bạ, Hồ sơ bạn bè, hoặc sau khi tạo nhóm).
+/// Mở khung chat với 1 thread/uid (từ Danh bạ, Hồ sơ bạn bè, thành viên nhóm, hoặc sau khi tạo nhóm).
 pub fn open_direct_chat(store: Entity<AppStore>, tid: String, cx: &mut App) {
-    if tid.is_empty() {
-        return;
-    }
-    store.update(cx, |s, cx| {
-        s.rail_tab = 0;
-        s.person_card = None;
-        cx.notify();
-    });
-    crate::app::chat_actions::select_thread(store, tid, cx);
+    crate::app::chat_actions::open_direct_chat(store, tid, cx);
 }
 
 pub fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
