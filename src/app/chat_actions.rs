@@ -3766,22 +3766,194 @@ pub fn delete_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
             return;
         }
         if ok > 0 {
+            let hidden_cache = spawn_bg(async move {
+                tokio::task::spawn_blocking(|| api::hidden_or_trashed_messages(500))
+                    .await
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
+                s.hidden_msgs_cache = hidden_cache;
+                let msg = if total > 1 {
+                    if s.lang().is_en() {
+                        format!("Deleted {ok}/{total} items · Kept in Trash")
+                    } else {
+                        format!("Đã xóa {ok}/{total} mục · Đã lưu bản sao vào Thùng rác")
+                    }
+                } else if s.lang().is_en() {
+                    "Deleted for me · Copy kept in Trash".to_string()
+                } else {
+                    "Đã xóa ở phía tôi · Đã lưu bản sao vào Thùng rác".to_string()
+                };
+                s.show_toast(msg, ok < total, cx);
+            });
             reload_chat_async(store.clone(), tid, cx).await;
             load_threads_async(store.clone(), cx).await;
-            if total > 1 {
-                store.update(cx, |s, cx| {
-                    let msg = if s.lang().is_en() {
-                        format!("Deleted {ok}/{total} items")
-                    } else {
-                        format!("Đã xóa {ok}/{total} mục")
-                    };
-                    s.show_toast(msg, ok < total, cx);
-                });
-            }
         } else if let Some(e) = last_err {
             store.update(cx, |s, cx| {
                 s.show_toast(e, true, cx);
             });
+        }
+    })
+    .detach();
+}
+
+/// Mở hộp thoại Chuyển tiếp cho 1 mục Ảnh/Video/Tệp/Link từ Info Panel hoặc Lightbox:
+/// ưu tiên dùng thẳng chỉ số `s.messages` nếu tin đang nằm trong RAM, nếu không thì dùng
+/// `s.forward_media` (tra cứu tin gốc từ SQLite theo `msg_id`/`cli_id`).
+#[allow(clippy::too_many_arguments)]
+pub fn open_forward_for_media_item(
+    store: Entity<AppStore>,
+    thread_id: String,
+    msg_id: String,
+    cli_id: String,
+    url: String,
+    title: String,
+    from_lightbox: bool,
+    cx: &mut App,
+) {
+    store.update(cx, |s, cx| {
+        if !s.logged_in {
+            return;
+        }
+        let eff_tid = if !thread_id.trim().is_empty() {
+            thread_id.trim().to_string()
+        } else {
+            s.active.clone().unwrap_or_default()
+        };
+        let mid = msg_id.trim();
+        let cid = cli_id.trim();
+        let clean_url = url.trim();
+        if from_lightbox {
+            s.lightbox = None;
+        }
+        s.side_ctx = None;
+        let mem_idx = if s.active.as_deref() == Some(eff_tid.as_str()) {
+            s.messages.iter().position(|m| {
+                (!mid.is_empty() && m.id == mid)
+                    || (!cid.is_empty() && m.cli_id == cid)
+                    || (!clean_url.is_empty()
+                        && m.attachment.as_ref().is_some_and(|a| {
+                            a.url == clean_url || a.href == clean_url || a.thumb == clean_url
+                        }))
+            })
+        } else {
+            None
+        };
+        s.forward_batch = None;
+        s.forward_search.clear();
+        if let Some(idx) = mem_idx {
+            s.forward_media = None;
+            s.forward_for = Some(idx);
+        } else {
+            s.forward_for = None;
+            s.forward_media = Some(crate::app::ForwardMediaTarget {
+                thread_id: eff_tid,
+                msg_id: mid.to_string(),
+                cli_id: cid.to_string(),
+                url: clean_url.to_string(),
+                title: title.trim().to_string(),
+            });
+        }
+        cx.notify();
+    });
+}
+
+/// Thực hiện chuyển tiếp mục Ảnh/Video/Tệp/Link (từ Info Panel / Lightbox) tới danh sách đích.
+pub fn forward_media_now(
+    store: Entity<AppStore>,
+    media: crate::app::ForwardMediaTarget,
+    targets: Vec<String>,
+    note: String,
+    cx: &mut App,
+) {
+    let targets: Vec<String> = targets
+        .into_iter()
+        .map(|x| x.trim().to_string())
+        .filter(|x| !x.is_empty())
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
+    store.update(cx, |s, cx| {
+        s.forward_media = None;
+        s.forward_for = None;
+        s.forward_batch = None;
+        s.forward_search.clear();
+        cx.notify();
+    });
+    let count = targets.len();
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let note_clean = note.trim().to_string();
+        let targets_bg = targets.clone();
+        let media_bg = media.clone();
+        let res = spawn_bg(async move {
+            let fwd_res = if !media_bg.thread_id.is_empty()
+                && (!media_bg.msg_id.is_empty() || !media_bg.cli_id.is_empty())
+            {
+                api::forward_msg_by_id(
+                    &media_bg.thread_id,
+                    &media_bg.msg_id,
+                    &media_bg.cli_id,
+                    &targets_bg,
+                )
+                .await
+            } else {
+                Err("không có mã tin nhắn gốc".to_string())
+            };
+            if let Err(e) = fwd_res {
+                if media_bg.url.is_empty() {
+                    return Err(e);
+                }
+                for dest in &targets_bg {
+                    api::save_media_to_cloud(dest, &media_bg.url, &media_bg.title).await?;
+                }
+            }
+            if !note_clean.is_empty() {
+                for dest in &targets_bg {
+                    let _ = api::send_text(dest, &note_clean).await;
+                }
+            }
+            Ok::<(), String>(())
+        })
+        .await
+        .unwrap_or_else(|e| Err(e.to_string()));
+
+        let valid = cx.update(|cx| {
+            let s = store.read(cx);
+            s.logged_in && s.session_gen == sess_gen
+        });
+        if !valid {
+            return;
+        }
+        match res {
+            Ok(()) => {
+                store.update(cx, |s, cx| {
+                    let msg = if s.lang().is_en() {
+                        format!("Forwarded to {count} conversation(s)")
+                    } else {
+                        format!("Đã chuyển tiếp tới {count} hội thoại")
+                    };
+                    s.show_toast(msg, false, cx);
+                });
+                load_threads_async(store, cx).await;
+            }
+            Err(e) => {
+                store.update(cx, |s, cx| {
+                    s.show_toast(e, true, cx);
+                });
+            }
         }
     })
     .detach();

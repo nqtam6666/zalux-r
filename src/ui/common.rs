@@ -474,9 +474,25 @@ pub fn resolve_person_identity(
         take_name(&mut name, &store.me.name);
         take_av(&mut avatar, &store.me.avatar);
     }
-    if let Some(ex) = extra.get(key) {
-        take_name(&mut name, &ex.name);
-        take_av(&mut avatar, &ex.avatar);
+    // Ưu tiên tên gợi nhớ (alias) đã hợp nhất trên `store.threads` / `store.friends`
+    // trước các nguồn tên gốc (`extra`, `cached_user_mini`, `group_info.members`).
+    if name.is_empty() || avatar.is_empty() {
+        if let Some(t) = store.threads.iter().find(|t| t.id == key && !t.group) {
+            take_name(&mut name, &t.name);
+            take_av(&mut avatar, &t.avatar);
+        }
+    }
+    if name.is_empty() || avatar.is_empty() {
+        if let Some(f) = store.friends.iter().find(|f| f.uid == key) {
+            take_name(&mut name, &f.name);
+            take_av(&mut avatar, &f.avatar);
+        }
+    }
+    if name.is_empty() || avatar.is_empty() {
+        if let Some(ex) = extra.get(key) {
+            take_name(&mut name, &ex.name);
+            take_av(&mut avatar, &ex.avatar);
+        }
     }
     if name.is_empty() || avatar.is_empty() {
         if let Some(c) = api::cached_user_mini(key) {
@@ -493,18 +509,6 @@ pub fn resolve_person_identity(
         {
             take_name(&mut name, &gm.name);
             take_av(&mut avatar, &gm.avatar);
-        }
-    }
-    if name.is_empty() || avatar.is_empty() {
-        if let Some(t) = store.threads.iter().find(|t| t.id == key && !t.group) {
-            take_name(&mut name, &t.name);
-            take_av(&mut avatar, &t.avatar);
-        }
-    }
-    if name.is_empty() || avatar.is_empty() {
-        if let Some(f) = store.friends.iter().find(|f| f.uid == key) {
-            take_name(&mut name, &f.name);
-            take_av(&mut avatar, &f.avatar);
         }
     }
     if name.is_empty() {
@@ -601,6 +605,9 @@ pub fn request_image_for_store(
     if let Some(hit) = media_cache::get_cached(src, width_hint, rot) {
         return Some(hit);
     }
+    if media_cache::is_in_fail_backoff(src, width_hint, rot, false) {
+        return None;
+    }
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     if let Some(hit) = media_cache::request_image(src.to_string(), width_hint, rot, move |key| {
         let _ = tx.send(key);
@@ -630,6 +637,9 @@ pub fn request_avatar_image_for_store(
     if let Some(hit) = media_cache::get_cached_avatar(src, width_hint) {
         return Some(hit);
     }
+    if media_cache::is_in_fail_backoff(src, width_hint, 0, true) {
+        return None;
+    }
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     if let Some(hit) = media_cache::request_avatar_image(src.to_string(), width_hint, move |key| {
         let _ = tx.send(key);
@@ -658,6 +668,9 @@ pub fn request_emoji_for_store(
     }
     if let Some(hit) = media_cache::get_cached_emoji_cell(pos) {
         return Some(hit);
+    }
+    if media_cache::is_emoji_in_fail_backoff(pos) {
+        return None;
     }
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     if let Some(hit) = media_cache::request_emoji_cell(pos.to_string(), move |key| {

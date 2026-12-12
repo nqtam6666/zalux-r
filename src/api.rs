@@ -2298,6 +2298,24 @@ pub fn cached_user_mini(uid: &str) -> Option<UserMini> {
         .and_then(|m| m.get(key).cloned())
 }
 
+/// Xoá 1 người dùng khỏi RAM cache mini-profile (vd khi vừa đổi tên gợi nhớ).
+pub fn invalidate_user_mini(uid: &str) {
+    let key = uid.trim();
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(mut map) = user_mini_cache().lock() {
+        map.remove(key);
+    }
+}
+
+/// Xả toàn bộ RAM cache mini-profile (khi đồng bộ lại danh sách bạn bè / alias).
+pub fn clear_user_mini_cache() {
+    if let Ok(mut map) = user_mini_cache().lock() {
+        map.clear();
+    }
+}
+
 /// Tra cứu hàng loạt tên + avatar cho danh sách UID/globalId (dùng chung cho Cảm xúc,
 /// Bình chọn, Đã xem): kiểm tra RAM cache → SQLite cục bộ → gọi batch API `user_profiles_bulk`
 /// + `group_member_profiles_bulk` (thành viên nhóm ngoài danh bạ) trên worker Tokio.
@@ -3389,6 +3407,25 @@ pub async fn forward_many(
     }
     let res = core()
         .forward_message(from, payload, targets, msg_type, None)
+        .await
+        .map(|_| ());
+    if res.is_ok() {
+        for t in targets {
+            invalidate_thread_msg_cache(t);
+        }
+    }
+    res
+}
+
+/// Chuyển tiếp tin nhắn gốc từ SQLite theo `msg_id`/`cli_id` tới danh sách hội thoại đích.
+pub async fn forward_msg_by_id(
+    tid: &str,
+    msg_id: &str,
+    cli_id: &str,
+    targets: &[String],
+) -> Result<(), String> {
+    let res = core()
+        .forward_message_by_id(tid, msg_id, cli_id, targets)
         .await
         .map(|_| ());
     if res.is_ok() {

@@ -788,6 +788,33 @@ fn get_cached_inner(
     None
 }
 
+/// Kiểm tra nhanh xem khoá ảnh đang nằm trong khoảng thời gian backoff lỗi hay không
+/// (tránh tạo `oneshot` + `cx.spawn` vô ích trên luồng UI khi URL vừa lỗi).
+pub fn is_in_fail_backoff(src: &str, width: u32, rotate_deg: u32, square_crop: bool) -> bool {
+    if src.is_empty() {
+        return true;
+    }
+    let key = make_key(src, width, rotate_deg, square_crop);
+    cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.failed.get(&key).map(|(ts, _)| ts.elapsed().as_secs() < FAIL_BACKOFF_SECS))
+        .unwrap_or(false)
+}
+
+/// Kiểm tra nhanh xem khoá ô emoji đang nằm trong khoảng thời gian backoff lỗi hay không.
+pub fn is_emoji_in_fail_backoff(pos: &str) -> bool {
+    if pos.trim().is_empty() {
+        return true;
+    }
+    let key = format!("emoji:{pos}");
+    cache()
+        .lock()
+        .ok()
+        .and_then(|g| g.failed.get(&key).map(|(ts, _)| ts.elapsed().as_secs() < FAIL_BACKOFF_SECS))
+        .unwrap_or(false)
+}
+
 /// Đảm bảo ảnh được tải bất đồng bộ trên Tokio pool; trả `Some` nếu đã nằm trong RAM,
 /// hoặc đăng ký `on_ready` (gọi khi xong; nếu key đang inflight vẫn không tải trùng).
 pub fn request_image(
@@ -880,7 +907,8 @@ fn request_image_inner(
                 let retries = g.failed.get(&key_bg).map(|(_, n)| *n).unwrap_or(0);
                 g.failed
                     .insert(key_bg.clone(), (std::time::Instant::now(), retries.saturating_add(1)));
-                ws
+                // Không gọi waiter khi tải/giải mã thất bại — tránh bão `AppStore::notify()` mỗi 24ms.
+                Vec::new()
             }
         } else {
             Vec::new()
@@ -949,12 +977,13 @@ pub fn request_emoji_cell(
                 g.failed.remove(&key_bg);
                 g.emojis
                     .insert(key_bg.clone(), img, next_tick(), &mut dropped);
+                ws
             } else {
                 let retries = g.failed.get(&key_bg).map(|(_, n)| *n).unwrap_or(0);
                 g.failed
                     .insert(key_bg.clone(), (std::time::Instant::now(), retries.saturating_add(1)));
+                Vec::new()
             }
-            ws
         } else {
             Vec::new()
         };

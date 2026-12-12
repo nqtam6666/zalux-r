@@ -3609,21 +3609,22 @@ pub fn render_person_card(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let (lang, pal, me_uid, me, thread_match, is_friend_list, all_threads) = {
+    let (lang, pal, me_uid, me, thread_match, friend_match, all_threads) = {
         let s = store.read(cx);
         let me_uid = current_uid(s);
-        let tm = s.threads.iter().find(|t| t.id == person.uid).cloned();
-        let in_friends = s.friends.iter().any(|f| f.uid == person.uid);
+        let tm = s.threads.iter().find(|t| t.id == person.uid && !t.group).cloned();
+        let fm = s.friends.iter().find(|f| f.uid == person.uid).cloned();
         (
             s.lang(),
             palette(&s.shell_settings.theme),
             me_uid,
             s.me.clone(),
             tm,
-            in_friends,
+            fm,
             s.threads.clone(),
         )
     };
+    let is_friend_list = friend_match.is_some();
 
     let is_self = (!me_uid.is_empty() && person.uid == me_uid)
         || (!store.read(cx).my_uid.is_empty() && person.uid == store.read(cx).my_uid);
@@ -3636,10 +3637,12 @@ pub fn render_person_card(
         } else {
             person.name.clone()
         }
-    } else if let Some(d) = detail.filter(|x| !x.name.is_empty()) {
-        d.name.clone()
     } else if let Some(th) = thread_match.as_ref().filter(|x| !x.name.is_empty()) {
         th.name.clone()
+    } else if let Some(fr) = friend_match.as_ref().filter(|x| !x.name.is_empty()) {
+        fr.name.clone()
+    } else if let Some(d) = detail.filter(|x| !x.name.is_empty()) {
+        d.name.clone()
     } else if !person.name.is_empty() {
         person.name.clone()
     } else {

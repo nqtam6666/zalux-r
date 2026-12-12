@@ -109,7 +109,7 @@ pub fn is_other_thread(t: &api::Thread) -> bool {
 }
 
 /// Chuẩn hoá chữ thường + bỏ dấu tiếng Việt cơ bản cho tìm kiếm tên hội thoại trên sidebar/modal.
-fn fold_vi_search(s: &str) -> String {
+pub fn fold_vi_search(s: &str) -> String {
     s.chars()
         .flat_map(|c| c.to_lowercase())
         .map(|c| match c {

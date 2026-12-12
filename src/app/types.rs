@@ -31,6 +31,17 @@ pub struct PendingAttachment {
     pub is_image: bool,
 }
 
+/// Mục ảnh/video/tệp/link được mở hộp thoại Chuyển tiếp trực tiếp từ Info Panel hoặc Lightbox
+/// (kể cả khi tin nhắn gốc đã cuộn ra ngoài cửa sổ `s.messages` trong RAM).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ForwardMediaTarget {
+    pub thread_id: String,
+    pub msg_id: String,
+    pub cli_id: String,
+    pub url: String,
+    pub title: String,
+}
+
 /// Trạng thái soạn tin dở dang lưu riêng cho từng hội thoại (văn bản, ảnh/tệp dán sẵn, định dạng, trả lời).
 #[derive(Clone, Debug, Default)]
 pub struct ThreadDraft {

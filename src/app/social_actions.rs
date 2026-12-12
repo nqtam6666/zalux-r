@@ -2345,7 +2345,9 @@ pub fn alias_now(store: Entity<AppStore>, cx: &mut App) {
         (s.session_gen, tid, s.alias.trim().to_string())
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let res = spawn_bg(async move { api::set_alias(&tid, &alias).await }).await;
+        let tid_bg = tid.clone();
+        let alias_bg = alias.clone();
+        let res = spawn_bg(async move { api::set_alias(&tid_bg, &alias_bg).await }).await;
         let still_valid = cx.update(|cx| {
             let s = store.read(cx);
             s.logged_in && s.session_gen == sess_gen
@@ -2355,14 +2357,34 @@ pub fn alias_now(store: Entity<AppStore>, cx: &mut App) {
         }
         match res {
             Ok(Ok(())) => {
-                let lang = lang_of(&store, cx);
-                toast_async_if_sess(
-                    &store,
-                    sess_gen,
-                    t(lang, "Đã lưu biệt danh", "Alias saved"),
-                    false,
-                    cx,
-                );
+                api::invalidate_user_mini(&tid);
+                crate::ui::info::clear_person_cache();
+                store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    if !alias.is_empty() {
+                        for th in s.threads.iter_mut() {
+                            if th.id == tid && !th.group {
+                                th.name = alias.clone();
+                            }
+                        }
+                        for fr in s.friends.iter_mut() {
+                            if fr.uid == tid {
+                                fr.name = alias.clone();
+                            }
+                        }
+                        if let Some(pc) = s.person_card.as_mut() {
+                            if pc.uid == tid {
+                                pc.name = alias.clone();
+                            }
+                        }
+                    }
+                    let lang = s.lang();
+                    s.show_toast(t(lang, "Đã lưu biệt danh", "Alias saved"), false, cx);
+                });
+                let store_fr = store.clone();
+                cx.update(|cx| refresh_friends_silent(store_fr, cx));
                 refresh_threads_async(store, cx).await;
             }
             Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),

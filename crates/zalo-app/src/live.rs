@@ -837,14 +837,30 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
     }
 
     // Upload asyncfile xong: server đẩy `file_done` (url) qua controls.
-    // Trả fileUrl cho `send_file` đang chờ rồi bắn event cho UI.
+    // Đồng bộ realtime đổi tên gợi nhớ (alias) / kết bạn từ điện thoại hoặc thiết bị khác.
     if let Some(controls) = data.get("controls").and_then(|x| x.as_array()) {
         for c in controls {
             let Some(content) = c.get("content") else { continue };
             let act_type = content
                 .get("act_type")
+                .or_else(|| content.get("act"))
                 .and_then(|x| x.as_str())
                 .unwrap_or("");
+            if let Some((uid, alias, needs_refresh)) = extract_alias_control(content) {
+                if !uid.is_empty() {
+                    core.update_alias_cache_entry(&uid, &alias);
+                }
+                core.emit(
+                    "alias-changed",
+                    json!({
+                        "uid": uid,
+                        "alias": alias,
+                        "refresh": needs_refresh,
+                        "source": act_type,
+                    }),
+                );
+                continue;
+            }
             if act_type.contains("friend")
                 || act_type == "add_friend"
                 || act_type == "accept_friend"
@@ -855,6 +871,9 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 continue;
             }
             if act_type != "file_done" {
+                if std::env::var("ZALUX_WS_DEBUG").is_ok() && !act_type.is_empty() {
+                    eprintln!("[ws-control] unhandled act_type={act_type} content={content}");
+                }
                 continue;
             }
             let file_id = content
@@ -1789,16 +1808,50 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                         );
                     }
                 }
-                _ => {}
+                _ => {
+                    if let Some((uid, alias, needs_refresh)) = extract_alias_control(a) {
+                        if !uid.is_empty() {
+                            core.update_alias_cache_entry(&uid, &alias);
+                        }
+                        core.emit(
+                            "alias-changed",
+                            json!({
+                                "uid": uid,
+                                "alias": alias,
+                                "refresh": needs_refresh,
+                                "source": act_type,
+                            }),
+                        );
+                    }
+                }
             }
         }
     }
-    // `controls[]` cũng có thể chứa `content.act == "online_status"`.
+    // `controls[]` cũng có thể chứa `content.act == "online_status"` hoặc sự kiện đổi tên gợi nhớ (`alias`).
     if let Some(arr) = data.get("controls").and_then(|x| x.as_array()) {
         for c in arr {
             let Some(content) = c.get("content") else {
                 continue;
             };
+            if let Some((uid, alias, needs_refresh)) = extract_alias_control(content) {
+                if !uid.is_empty() {
+                    core.update_alias_cache_entry(&uid, &alias);
+                }
+                core.emit(
+                    "alias-changed",
+                    json!({
+                        "uid": uid,
+                        "alias": alias,
+                        "refresh": needs_refresh,
+                        "source": content
+                            .get("act_type")
+                            .or_else(|| content.get("act"))
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("control"),
+                    }),
+                );
+                continue;
+            }
             if content.get("act").and_then(|x| x.as_str()) == Some("online_status") {
                 let d = content
                     .get("data")
@@ -1819,6 +1872,62 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             }
         }
     }
+}
+
+/// Nhận diện gói điều khiển đổi/xoá tên gợi nhớ (`alias`) từ điện thoại hoặc thiết bị khác.
+/// Trả về `(uid, alias_moi, needs_refresh)` nếu gói là sự kiện alias.
+fn extract_alias_control(content: &Value) -> Option<(String, String, bool)> {
+    let act = content
+        .get("act_type")
+        .or_else(|| content.get("act"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let parsed_data = content
+        .get("data")
+        .and_then(|x| {
+            x.as_str()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .or_else(|| Some(x.clone()))
+        })
+        .unwrap_or(Value::Null);
+    let has_alias_field = content.get("alias").is_some() || parsed_data.get("alias").is_some();
+    let is_alias_act = act.contains("alias") || act == "change_alias" || act == "remove_alias";
+    if !is_alias_act && !has_alias_field {
+        return None;
+    }
+    let uid = {
+        let a = id_str(
+            parsed_data
+                .get("friendId")
+                .or_else(|| parsed_data.get("userId"))
+                .or_else(|| parsed_data.get("uid"))
+                .or_else(|| parsed_data.get("id")),
+        );
+        if !a.is_empty() {
+            a
+        } else {
+            id_str(
+                content
+                    .get("friendId")
+                    .or_else(|| content.get("userId"))
+                    .or_else(|| content.get("uid")),
+            )
+        }
+    };
+    let alias = if act.contains("remove") || act.contains("delete") {
+        String::new()
+    } else {
+        parsed_data
+            .get("alias")
+            .or_else(|| content.get("alias"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    };
+    let needs_refresh = uid.is_empty() || (alias.is_empty() && !act.contains("remove") && !act.contains("delete"));
+    Some((uid, alias, needs_refresh))
 }
 
 /// Id Zalo có thể là chuỗi hoặc number (`uidFrom/idTo/msgId`) → chuỗi.
@@ -3156,6 +3265,30 @@ mod tests {
         assert_eq!(
             delete_target_thread_from_content(r#"{"uidTo":"me1","uidFrom":"peer_99"}"#, "me1"),
             Some("peer_99".to_string())
+        );
+    }
+
+    #[test]
+    fn alias_control_event_updates_cache_and_emits_realtime_event() {
+        let (core, mut rx, _dir) = core_with_events();
+        let pkt = json!({
+            "data": {
+                "controls": [{
+                    "content": {
+                        "act_type": "update_alias",
+                        "data": r#"{"friendId":"777888","alias":"Anh Nam Dev"}"#
+                    }
+                }]
+            }
+        });
+        dispatch_chat(&core, "me1", &pkt);
+        let (ev, payload) = rx.try_recv().expect("update_alias phải emit alias-changed");
+        assert_eq!(ev, "alias-changed");
+        assert_eq!(payload["uid"], "777888");
+        assert_eq!(payload["alias"], "Anh Nam Dev");
+        assert_eq!(
+            core.cached_aliases_for_session().get("777888").map(String::as_str),
+            Some("Anh Nam Dev")
         );
     }
 }

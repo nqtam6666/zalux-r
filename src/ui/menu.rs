@@ -162,8 +162,10 @@ pub struct MediaMenu {
     pub savable: bool,
 }
 
-/// Mục menu chuột phải gọn gàng chuẩn `main` (loại bỏ `reply`, `forward`, `react`
-/// đã nằm sẵn trên thanh hover nổi ngoài bong bóng tin nhắn để tránh trùng lặp).
+/// Mục menu chuột phải tin nhắn:
+/// - Giữ `forward` (Chuyển tiếp) ngay menu chính để không phụ thuộc nút hover nổi.
+/// - Đưa `hidemsg` (Ẩn tin nhắn — thao tác dùng thường xuyên) xuống đáy menu chính;
+///   đẩy `delete` (Xóa chỉ ở phía tôi) vào submenu "Tuỳ chọn khác" để tránh bấm nhầm.
 pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
     if ctx.system {
         let mut out = vec!["copy", "detail"];
@@ -172,7 +174,11 @@ pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
         }
         return out;
     }
-    let mut out = vec!["copy", "select"];
+    let mut out = vec!["copy"];
+    if !ctx.oa {
+        out.push("forward");
+    }
+    out.push("select");
     if ctx.poll.is_some() {
         out.push("copypoll");
     }
@@ -191,19 +197,19 @@ pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
     }
     out.push("detail");
     out.push("more");
-    if ctx.has_ids && !ctx.pending {
-        out.push("delete");
-    }
+    out.push("hidemsg");
     out
 }
 
-/// Mục trong submenu "Tuỳ chọn khác" (thứ tự Zalo: lưu docs, nhắc hẹn, ẩn tin, thùng rác, thu hồi).
+/// Mục trong submenu "Tuỳ chọn khác": lưu docs, nhắc hẹn, chuyển vào thùng rác, xóa ở phía tôi, thu hồi.
 pub fn more_items(ctx: &MenuCtx) -> Vec<&'static str> {
     let mut out = vec!["savedoc"];
     if !ctx.system {
         out.push("remind");
-        out.push("hidemsg");
         out.push("trashmsg");
+    }
+    if ctx.has_ids && !ctx.pending {
+        out.push("delete");
     }
     if ctx.mine && !ctx.oa && !ctx.system && ctx.has_ids && !ctx.pending {
         out.push("recall");
@@ -905,6 +911,27 @@ pub fn render_message_menu(
                     },
                 ));
             }
+            "hidemsg" => {
+                panel = panel.child(ctx_sep(pal)).child(ctx_row(
+                    "mctx-hide",
+                    if ctx.hidden {
+                        IconKind::Eye
+                    } else {
+                        IconKind::EyeOff
+                    },
+                    if ctx.hidden {
+                        t(lang, "Bỏ ẩn tin nhắn", "Unhide message")
+                    } else {
+                        t(lang, "Ẩn tin nhắn", "Hide message")
+                    },
+                    false,
+                    false,
+                    false,
+                    pal,
+                    Some(Box::new(close_more_hover)),
+                    move |_, cx| run_msg_action(&st, idx, "hidemsg", mx as f64, my as f64, cx),
+                ));
+            }
             "delete" => {
                 let del_lbl = if album_len > 1 {
                     if lang.is_en() {
@@ -1032,6 +1059,28 @@ pub fn render_message_menu(
                         pal,
                         None,
                         move |_, cx| run_msg_action(&st, idx, "trashmsg", mx as f64, my as f64, cx),
+                    ));
+                }
+                "delete" => {
+                    let del_lbl = if album_len > 1 {
+                        if lang.is_en() {
+                            format!("Delete all ({album_len}) for me")
+                        } else {
+                            format!("Xóa tất cả ({album_len}) ở phía tôi")
+                        }
+                    } else {
+                        t(lang, "Xóa chỉ ở phía tôi", "Delete for me only").to_string()
+                    };
+                    sub_panel = sub_panel.child(ctx_sep(pal)).child(ctx_row(
+                        "mctx-sub-delete",
+                        IconKind::Trash,
+                        del_lbl,
+                        true,
+                        false,
+                        false,
+                        pal,
+                        None,
+                        move |_, cx| run_msg_action(&st, idx, "delete", mx as f64, my as f64, cx),
                     ));
                 }
                 "recall" => {
@@ -1920,6 +1969,38 @@ pub fn render_side_context_menu(
                         },
                     ));
                 }
+            }
+
+            // 2b. Chuyển tiếp mục media này tới hội thoại khác (#49)
+            if !url.is_empty() || !msg_id.is_empty() || !cli_id.is_empty() {
+                let st_fwd = store.clone();
+                let tid_f = thread_id.clone();
+                let mid_f = msg_id.clone();
+                let cid_f = cli_id.clone();
+                let url_f = url.clone();
+                let name_f = name_hint.clone();
+                panel = panel.child(ctx_row(
+                    "sctx-media-forward",
+                    IconKind::Forward,
+                    t(lang, "Chuyển tiếp", "Forward"),
+                    false,
+                    false,
+                    false,
+                    pal,
+                    None,
+                    move |_, cx| {
+                        chat_actions::open_forward_for_media_item(
+                            st_fwd.clone(),
+                            tid_f.clone(),
+                            mid_f.clone(),
+                            cid_f.clone(),
+                            url_f.clone(),
+                            name_f.clone(),
+                            from_lightbox,
+                            cx,
+                        );
+                    },
+                ));
             }
 
             // 3. Lưu vào Cloud (My Documents) — dùng cùng cơ chế forward tin gốc như chuột phải ở chat
@@ -3312,14 +3393,22 @@ mod tests {
             ..Default::default()
         };
         let items = menu_items(&ctx);
-        for req in ["copy", "select", "pin", "star", "detail", "more", "delete"] {
+        for req in [
+            "copy", "forward", "select", "pin", "star", "detail", "more", "hidemsg",
+        ] {
             assert!(items.contains(&req), "missing {req}");
         }
-        for dedup in ["reply", "forward", "react"] {
+        assert_eq!(items.last().copied(), Some("hidemsg"));
+        assert!(!items.contains(&"delete"), "delete moved to more submenu");
+        for dedup in ["reply", "react"] {
             assert!(!items.contains(&dedup), "should not duplicate {dedup}");
         }
-        assert!(more_items(&ctx).contains(&"remind"));
-        assert!(more_items(&ctx).contains(&"recall"));
+        let more = more_items(&ctx);
+        assert!(more.contains(&"remind"));
+        assert!(more.contains(&"trashmsg"));
+        assert!(more.contains(&"delete"));
+        assert!(more.contains(&"recall"));
+        assert!(!more.contains(&"hidemsg"));
 
         let oa_ctx = MenuCtx {
             mine: true,
@@ -3329,6 +3418,8 @@ mod tests {
         };
         assert!(!menu_items(&oa_ctx).contains(&"pin"));
         assert!(!menu_items(&oa_ctx).contains(&"forward"));
+        assert!(menu_items(&oa_ctx).contains(&"hidemsg"));
+        assert!(more_items(&oa_ctx).contains(&"delete"));
         assert!(!more_items(&oa_ctx).contains(&"recall"));
 
         let sys_ctx = MenuCtx {

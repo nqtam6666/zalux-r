@@ -286,6 +286,7 @@ impl RootShell {
                     || s.group_popup_open
                     || s.forward_for.is_some()
                     || s.forward_batch.is_some()
+                    || s.forward_media.is_some()
                     || s.poll_modal_open
                     || s.poll_detail_modal.is_some()
                     || s.hide_conv_for.is_some()

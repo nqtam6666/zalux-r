@@ -807,43 +807,19 @@ impl AppCore {
         // Hợp nhất tên gợi nhớ (alias) người dùng đã đặt (`GET /api/alias/list/v2`, 12205).
         // Giữ bản alias gần nhất theo `(session_gen, me_uid)` nếu API alias tạm lỗi để tên gợi nhớ không bị nháy
         // về tên gốc trên hàng loạt thẻ hội thoại.
-        static ALIAS_CACHE: std::sync::OnceLock<
-            std::sync::Mutex<((u64, String), std::collections::HashMap<String, String>)>,
-        > = std::sync::OnceLock::new();
-        let alias_key = (guard.session_gen, me_uid.clone());
         let aliases_map = match self.get_aliases().await {
             Ok(m) => {
                 if !self.check_session_guard(&guard) {
                     return Err("phiên đã thay đổi".into());
                 }
-                let lock = ALIAS_CACHE.get_or_init(|| {
-                    std::sync::Mutex::new(((0, String::new()), std::collections::HashMap::new()))
-                });
-                if let Ok(mut g) = lock.lock() {
-                    *g = (alias_key, m.clone());
-                }
-                if let Ok(js) = serde_json::to_string(&m) {
-                    self.db.set_setting("user_aliases", &js);
-                }
+                self.replace_alias_cache(&m);
                 m
             }
             Err(_) => {
                 if !self.check_session_guard(&guard) {
                     return Err("phiên đã thay đổi".into());
                 }
-                let lock = ALIAS_CACHE.get_or_init(|| {
-                    std::sync::Mutex::new(((0, String::new()), std::collections::HashMap::new()))
-                });
-                lock.lock()
-                    .ok()
-                    .filter(|g| g.0 == alias_key && !g.1.is_empty())
-                    .map(|g| g.1.clone())
-                    .or_else(|| {
-                        self.db
-                            .setting("user_aliases")
-                            .and_then(|s| serde_json::from_str(&s).ok())
-                    })
-                    .unwrap_or_default()
+                self.cached_aliases_for_session()
             }
         };
         if !aliases_map.is_empty() {
@@ -2197,10 +2173,12 @@ impl AppCore {
         )
         .await
         .map_err(|e| e.to_string())?;
-        // Xoá ngay trong SQLite + ghi tombstone `deleted_msg_ids` để đồng bộ mọi nơi
-        // và chặn `get-last-msgs` hồi sinh lại tin vừa xoá.
-        self.db
-            .delete_messages_by_ids(&[msg_id.to_string(), cli_msg_id.to_string()]);
+        check_zalo_ec(&res, "Xoá tin nhắn")?;
+        // Đưa bản cục bộ vào Thùng rác (`trashed = 1`) thay vì xoá cứng khỏi SQLite:
+        // tin vẫn biến mất ngay khỏi khung chat (và đã gọi API xoá phía Zalo), nhưng người dùng
+        // có thể xem lại hoặc khôi phục bản lưu cục bộ trong Thùng rác cho tới khi tự xoá vĩnh viễn.
+        let _ = self.db
+            .set_message_trashed(thread_id, msg_id, cli_msg_id, 0, true);
         Ok(res)
     }
 
@@ -2384,18 +2362,21 @@ impl AppCore {
         Ok(last_resp)
     }
 
-    /// Chuyển tiếp trực tiếp 1 tin nhắn gốc từ SQLite sang Cloud (`My Documents`) theo `msg_id`/`cli_msg_id`
-    /// bằng đúng API `/api/message/forward` (giữ nguyên preview ảnh/video/file như chuột phải ở chat).
-    pub async fn forward_message_by_id_to_cloud(
+    /// Chuyển tiếp 1 tin nhắn gốc từ SQLite theo `msg_id`/`cli_msg_id` tới danh sách hội thoại đích.
+    pub async fn forward_message_by_id(
         &self,
         thread_id: &str,
         msg_id: &str,
         cli_msg_id: &str,
-        cloud_id: &str,
+        targets: &[String],
     ) -> Result<Value, String> {
-        let target = cloud_id.trim();
-        if target.is_empty() {
-            return Err("chưa xác định được ID Cloud / My Documents".to_string());
+        let clean_targets: Vec<String> = targets
+            .iter()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty())
+            .collect();
+        if clean_targets.is_empty() {
+            return Err("chưa chọn hội thoại đích để chuyển tiếp".to_string());
         }
         let Some((msg_type, text, content)) =
             self.db.find_message_raw_by_id(thread_id, msg_id, cli_msg_id)
@@ -2412,7 +2393,24 @@ impl AppCore {
         } else {
             msg_type.as_str()
         };
-        self.forward_message(thread_id, &payload, &[target.to_string()], eff_type, None)
+        self.forward_message(thread_id, &payload, &clean_targets, eff_type, None)
+            .await
+    }
+
+    /// Chuyển tiếp trực tiếp 1 tin nhắn gốc từ SQLite sang Cloud (`My Documents`) theo `msg_id`/`cli_msg_id`
+    /// bằng đúng API `/api/message/forward` (giữ nguyên preview ảnh/video/file như chuột phải ở chat).
+    pub async fn forward_message_by_id_to_cloud(
+        &self,
+        thread_id: &str,
+        msg_id: &str,
+        cli_msg_id: &str,
+        cloud_id: &str,
+    ) -> Result<Value, String> {
+        let target = cloud_id.trim();
+        if target.is_empty() {
+            return Err("chưa xác định được ID Cloud / My Documents".to_string());
+        }
+        self.forward_message_by_id(thread_id, msg_id, cli_msg_id, &[target.to_string()])
             .await
     }
 
@@ -3728,7 +3726,68 @@ impl AppCore {
         r
     }
 
+    fn alias_cache_slot() -> &'static std::sync::Mutex<((u64, String), std::collections::HashMap<String, String>)> {
+        static ALIAS_CACHE: std::sync::OnceLock<
+            std::sync::Mutex<((u64, String), std::collections::HashMap<String, String>)>,
+        > = std::sync::OnceLock::new();
+        ALIAS_CACHE.get_or_init(|| {
+            std::sync::Mutex::new(((0, String::new()), std::collections::HashMap::new()))
+        })
+    }
+
+    fn alias_cache_key(&self) -> (u64, String) {
+        let guard = self.session_guard();
+        (guard.session_gen, guard.uid)
+    }
+
+    pub(crate) fn replace_alias_cache(&self, map: &std::collections::HashMap<String, String>) {
+        let key = self.alias_cache_key();
+        if let Ok(mut g) = Self::alias_cache_slot().lock() {
+            *g = (key, map.clone());
+        }
+        if let Ok(js) = serde_json::to_string(map) {
+            self.db.set_setting("user_aliases", &js);
+        }
+    }
+
+    pub(crate) fn cached_aliases_for_session(&self) -> std::collections::HashMap<String, String> {
+        let key = self.alias_cache_key();
+        Self::alias_cache_slot()
+            .lock()
+            .ok()
+            .filter(|g| g.0 == key && !g.1.is_empty())
+            .map(|g| g.1.clone())
+            .or_else(|| {
+                self.db
+                    .setting("user_aliases")
+                    .and_then(|s| serde_json::from_str(&s).ok())
+            })
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn update_alias_cache_entry(&self, user_id: &str, alias: &str) {
+        let uid = user_id.trim();
+        if uid.is_empty() {
+            return;
+        }
+        let key = self.alias_cache_key();
+        let mut map = self.cached_aliases_for_session();
+        let clean = alias.trim();
+        if clean.is_empty() {
+            map.remove(uid);
+        } else {
+            map.insert(uid.to_string(), clean.to_string());
+        }
+        if let Ok(mut g) = Self::alias_cache_slot().lock() {
+            *g = (key, map.clone());
+        }
+        if let Ok(js) = serde_json::to_string(&map) {
+            self.db.set_setting("user_aliases", &js);
+        }
+    }
+
     /// Danh sách tên gợi nhớ đã đặt cho bạn bè (`GET {alias}/api/alias/list/v2`, 12205).
+    /// Phân trang đầy đủ (`page 1..=20`, mỗi trang 200) và kiểm tra `error_code` để không xoá nhầm cache khi API lỗi.
     pub async fn get_aliases(&self) -> Result<std::collections::HashMap<String, String>, String> {
         let parts = self.session_parts()?;
         let mut ctx: Context = parts.ctx;
@@ -3736,26 +3795,44 @@ impl AppCore {
         ctx.api_version = PC_API_VERSION;
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["alias"])
             .unwrap_or_else(|| "https://alias-wpa.chat.zalo.me".to_string());
-        let v = zalo_core::api::pc_get_with_cookies(
-            &ctx,
-            &parts.secret,
-            &host,
-            "/api/alias/list/v2",
-            &json!({ "page": 1, "count": 200, "src": -1, "imei": parts.imei }),
-            Some(&parts.cookies),
-        )
-        .await
-        .map_err(|e| e.to_string())?;
         let mut map = std::collections::HashMap::new();
-        let items = v
-            .pointer("/data/items")
-            .or_else(|| v.get("items"))
-            .and_then(Value::as_array);
-        if let Some(arr) = items {
+        const PAGE_SIZE: usize = 200;
+        const MAX_PAGES: u32 = 20;
+        for page in 1..=MAX_PAGES {
+            let v = match zalo_core::api::pc_get_with_cookies(
+                &ctx,
+                &parts.secret,
+                &host,
+                "/api/alias/list/v2",
+                &json!({ "page": page, "count": PAGE_SIZE, "src": -1, "imei": parts.imei }),
+                Some(&parts.cookies),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err(e) if page == 1 => return Err(e.to_string()),
+                Err(_) => break,
+            };
+            if let Err(e) = check_zalo_ec(&v, "Tải tên gợi nhớ") {
+                if page == 1 {
+                    return Err(e);
+                }
+                break;
+            }
+            let items = v
+                .pointer("/data/items")
+                .or_else(|| v.get("items"))
+                .and_then(Value::as_array);
+            let Some(arr) = items else {
+                break;
+            };
+            let before = map.len();
             for item in arr {
                 let uid = item
                     .get("userId")
                     .or_else(|| item.get("friendId"))
+                    .or_else(|| item.get("uid"))
+                    .or_else(|| item.get("id"))
                     .map(|x| match x {
                         Value::String(s) => s.trim().to_string(),
                         Value::Number(n) => n.to_string(),
@@ -3772,6 +3849,9 @@ impl AppCore {
                     map.insert(uid, alias);
                 }
             }
+            if arr.len() < PAGE_SIZE || map.len() == before {
+                break;
+            }
         }
         Ok(map)
     }
@@ -3784,12 +3864,16 @@ impl AppCore {
         ctx.api_version = PC_API_VERSION;
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["alias"])
             .unwrap_or_else(|| "https://alias-wpa.chat.zalo.me".to_string());
-        let (path, payload) = if alias.trim().is_empty() {
-            ("/api/alias/remove", json!({ "friendId": user_id }))
+        let clean = alias.trim();
+        let (path, payload) = if clean.is_empty() {
+            (
+                "/api/alias/remove",
+                json!({ "friendId": user_id, "imei": parts.imei }),
+            )
         } else {
             (
                 "/api/alias/update",
-                json!({ "friendId": user_id, "alias": alias.trim(), "imei": parts.imei }),
+                json!({ "friendId": user_id, "alias": clean, "imei": parts.imei }),
             )
         };
         let resp = zalo_core::api::pc_get_with_cookies(
@@ -3802,6 +3886,8 @@ impl AppCore {
         )
         .await
         .map_err(|e| e.to_string())?;
+        check_zalo_ec(&resp, "Đặt tên gợi nhớ")?;
+        self.update_alias_cache_entry(user_id, clean);
         self.invalidate_friends_cache();
         Ok(resp)
     }
@@ -5711,6 +5797,15 @@ impl AppCore {
         if !self.check_session_guard(&guard) {
             return Err("phiên đã thay đổi".into());
         }
+        let mut aliases_map = self.cached_aliases_for_session();
+        if force || aliases_map.is_empty() {
+            if let Ok(fresh) = self.get_aliases().await {
+                if self.check_session_guard(&guard) {
+                    self.replace_alias_cache(&fresh);
+                    aliases_map = fresh;
+                }
+            }
+        }
         let mut out = Vec::new();
         let mut seen = std::collections::HashSet::<String>::new();
         let mut user_ops: Vec<FriendDbEntry> = Vec::with_capacity(raw_friends.len());
@@ -5721,7 +5816,7 @@ impl AppCore {
                 continue;
             }
             let ftype = f.get("type").and_then(Value::as_i64).unwrap_or(0);
-            let name = f
+            let raw_name = f
                 .get("displayName")
                 .or_else(|| f.get("zaloName"))
                 .or_else(|| f.get("username"))
@@ -5729,8 +5824,18 @@ impl AppCore {
                 .filter(|s| !s.is_empty())
                 .unwrap_or(&uid)
                 .to_string();
+            let alias = aliases_map
+                .get(&uid)
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .unwrap_or("");
+            let name = if !alias.is_empty() {
+                alias.to_string()
+            } else {
+                raw_name.clone()
+            };
             let avatar = clean_media_url(f.get("avatar").and_then(Value::as_str).unwrap_or(""));
-            if is_my_documents_profile(f, &name, &avatar) || friend_is_oa(f, &name, ftype) {
+            if is_my_documents_profile(f, &raw_name, &avatar) || friend_is_oa(f, &raw_name, ftype) {
                 continue;
             }
             let status = f.get("status").and_then(Value::as_str).unwrap_or("");
@@ -5760,7 +5865,8 @@ impl AppCore {
             out.push(json!({
                 "uid": uid,
                 "name": name,
-                "zalo_name": f.get("zaloName").and_then(Value::as_str).unwrap_or(""),
+                "zalo_name": f.get("zaloName").and_then(Value::as_str).unwrap_or(&raw_name),
+                "alias": alias,
                 "avatar": avatar,
                 "status": status,
                 "online": online,

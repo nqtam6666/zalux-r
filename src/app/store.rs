@@ -150,6 +150,7 @@ pub struct AppStore {
     pub hovered_msg_idx: Option<usize>,
     pub hovered_msg_gen: u64,
     pub forward_for: Option<usize>,
+    pub forward_media: Option<ForwardMediaTarget>,
     pub forward_search: String,
     pub reply_to: Option<api::Message>,
     pub logout_confirm: bool,
@@ -387,6 +388,7 @@ impl AppStore {
             hovered_msg_idx: None,
             hovered_msg_gen: 0,
             forward_for: None,
+            forward_media: None,
             forward_search: String::new(),
             reply_to: None,
             logout_confirm: false,
@@ -746,6 +748,7 @@ impl AppStore {
         self.selected_msgs.clear();
         self.forward_for = None;
         self.forward_batch = None;
+        self.forward_media = None;
         self.forward_search.clear();
         self.saved_files.clear();
         self.downloading_files.clear();
@@ -1003,6 +1006,7 @@ impl AppStore {
         self.lightbox = None;
         self.forward_for = None;
         self.forward_batch = None;
+        self.forward_media = None;
         self.react_detail = None;
         self.msg_detail = None;
         self.person_card = None;
