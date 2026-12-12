@@ -7,7 +7,8 @@ body:
     attributes:
       value: |
         Cảm ơn bạn đã góp ý cho Zalux!
-        Lưu ý: Theo chính sách [Anti-Abuse](../../CONTRIBUTING.md), dự án **không tiếp nhận** các tính năng spam, gửi tin nhắn hàng loạt hoặc tự động hoá nuôi tài khoản.
+        Vui lòng đọc [Quy chuẩn quyền riêng tư & phạm vi không tiếp nhận](https://github.com/todo-laterx/zalux-r/blob/main/CONTRIBUTING.md) trước khi gửi.
+        Dự án **không tiếp nhận** các yêu cầu vượt quyền riêng tư của người dùng khác (tìm tài khoản đã ẩn, vượt chặn kết bạn/nhắn tin, xem thông tin bị giới hạn) cũng như các tính năng spam, gửi tin hàng loạt hoặc nuôi tài khoản.
 
   - type: textarea
     id: problem
@@ -45,3 +46,13 @@ body:
       description: Đính kèm ảnh mockup, tham khảo từ Zalo PC/ứng dụng khác hoặc chi tiết kỹ thuật nếu có
     validations:
       required: false
+
+  - type: checkboxes
+    id: policy_check
+    attributes:
+      label: Xác nhận tuân thủ quy chuẩn dự án
+      options:
+        - label: Đề xuất này tôn trọng quyền riêng tư của người dùng khác (không tìm tài khoản đã ẩn, không vượt chặn kết bạn hoặc chặn tin nhắn)
+          required: true
+        - label: Đề xuất này tôn trọng giới hạn của nền tảng (không phục vụ spam, gửi tin hàng loạt hoặc tự động hoá nuôi tài khoản)
+          required: true
