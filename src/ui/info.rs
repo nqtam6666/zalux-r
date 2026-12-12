@@ -421,6 +421,16 @@ impl InfoPanelView {
                 }
             },
         ));
+        {
+            let mut prev_q = String::new();
+            subs.push(cx.observe(&archive_search_input, move |_, inp, cx| {
+                let cur = inp.read(cx).value().to_string();
+                if cur != prev_q {
+                    prev_q = cur;
+                    cx.notify();
+                }
+            }));
+        }
 
         let mut collapsed = HashSet::new();
         collapsed.insert("reminders");
@@ -1059,7 +1069,7 @@ impl InfoPanelView {
         pal: Palette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let q = self.archive_search_input.read(cx).value().trim().to_lowercase();
+        let q = crate::ui::sidebar::fold_vi_search(self.archive_search_input.read(cx).value().trim());
         let st_close = self.store.clone();
         let view_back = cx.entity().clone();
 
@@ -1228,7 +1238,7 @@ impl InfoPanelView {
                 let filt: Vec<&api::MediaFile> = media
                     .files
                     .iter()
-                    .filter(|f| q.is_empty() || f.title.to_lowercase().contains(&q))
+                    .filter(|f| q.is_empty() || crate::ui::sidebar::fold_vi_search(&f.title).contains(&q))
                     .collect();
                 if filt.is_empty() {
                     body = body.child(
@@ -1255,9 +1265,9 @@ impl InfoPanelView {
                     .iter()
                     .filter(|l| {
                         q.is_empty()
-                            || l.title.to_lowercase().contains(&q)
-                            || l.url.to_lowercase().contains(&q)
-                            || l.host.to_lowercase().contains(&q)
+                            || crate::ui::sidebar::fold_vi_search(&l.title).contains(&q)
+                            || crate::ui::sidebar::fold_vi_search(&l.url).contains(&q)
+                            || crate::ui::sidebar::fold_vi_search(&l.host).contains(&q)
                     })
                     .collect();
                 if filt.is_empty() {

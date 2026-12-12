@@ -275,6 +275,7 @@ pub struct ContactsPaneView {
     phone_searching: bool,
     phone_found: Option<api::UserProfileDetail>,
     phone_error: String,
+    last_search_query: String,
     last_lang: Lang,
     _subscriptions: Vec<Subscription>,
 }
@@ -313,6 +314,14 @@ impl ContactsPaneView {
                 cx.notify();
             }),
         );
+        // Hỗ trợ lọc trực tiếp khi đang gõ IME tiếng Việt (preedit không phát InputEvent::Change).
+        subs.push(cx.observe(&search_input, |this, inp, cx| {
+            let cur = inp.read(cx).value().to_string();
+            if cur != this.last_search_query {
+                this.last_search_query = cur;
+                cx.notify();
+            }
+        }));
         subs.push(
             cx.subscribe_in(&phone_input, window, |this, _inp, ev: &InputEvent, _w, cx| {
                 if matches!(ev, InputEvent::PressEnter { .. }) {
@@ -353,6 +362,7 @@ impl ContactsPaneView {
             phone_searching: false,
             phone_found: None,
             phone_error: String::new(),
+            last_search_query: String::new(),
             last_lang: lang,
             _subscriptions: subs,
         }
@@ -418,7 +428,7 @@ impl ContactsPaneView {
     fn render_top_bar(&self, pal: Palette, lang: Lang, cx: &mut Context<Self>) -> AnyElement {
         let s = self.store.read(cx);
         let tab = s.contacts_tab;
-        let query = self.search_input.read(cx).value().trim().to_lowercase();
+        let query = crate::ui::sidebar::fold_vi_search(self.search_input.read(cx).value().trim());
         let only_online = self.only_online;
         let online_cnt = s.friends.iter().filter(|f| f.online).count();
         let shown_friends = s
@@ -427,15 +437,18 @@ impl ContactsPaneView {
             .filter(|f| !only_online || f.online)
             .filter(|f| {
                 query.is_empty()
-                    || f.name.to_lowercase().contains(&query)
-                    || f.zalo_name.to_lowercase().contains(&query)
+                    || crate::ui::sidebar::fold_vi_search(&f.name).contains(&query)
+                    || (!f.zalo_name.is_empty()
+                        && crate::ui::sidebar::fold_vi_search(&f.zalo_name).contains(&query))
             })
             .count();
         let groups_cnt = s
             .threads
             .iter()
             .filter(|th| th.group)
-            .filter(|th| query.is_empty() || th.name.to_lowercase().contains(&query))
+            .filter(|th| {
+                query.is_empty() || crate::ui::sidebar::fold_vi_search(&th.name).contains(&query)
+            })
             .count();
         let incoming_cnt = s.incoming_reqs.iter().filter(|r| r.incoming).count();
         let sent_cnt = s.sent_reqs.len();
@@ -674,7 +687,7 @@ impl ContactsPaneView {
                 s.friends.iter().filter(|f| f.online).count(),
             )
         };
-        let query = self.search_input.read(cx).value().trim().to_lowercase();
+        let query = crate::ui::sidebar::fold_vi_search(self.search_input.read(cx).value().trim());
         let only_online = self.only_online;
         let sort_az = self.sort_az;
 
@@ -687,8 +700,9 @@ impl ContactsPaneView {
                 .filter(|f| !only_online || f.online)
                 .filter(|f| {
                     query.is_empty()
-                        || f.name.to_lowercase().contains(&query)
-                        || f.zalo_name.to_lowercase().contains(&query)
+                        || crate::ui::sidebar::fold_vi_search(&f.name).contains(&query)
+                        || (!f.zalo_name.is_empty()
+                            && crate::ui::sidebar::fold_vi_search(&f.zalo_name).contains(&query))
                 })
                 .collect();
             rows.sort_by(|a, b| {
@@ -1060,7 +1074,7 @@ impl ContactsPaneView {
         lang: Lang,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let query = self.search_input.read(cx).value().trim().to_lowercase();
+        let query = crate::ui::sidebar::fold_vi_search(self.search_input.read(cx).value().trim());
         let threads_len = self.store.read(cx).threads.len();
         let gkey = (threads_len, query.clone());
         if self.cached_groups_key != gkey {
@@ -1070,7 +1084,10 @@ impl ContactsPaneView {
                 .threads
                 .iter()
                 .filter(|th| th.group)
-                .filter(|th| query.is_empty() || th.name.to_lowercase().contains(&query))
+                .filter(|th| {
+                    query.is_empty()
+                        || crate::ui::sidebar::fold_vi_search(&th.name).contains(&query)
+                })
                 .cloned()
                 .collect();
             let gl = groups.len();
@@ -2338,6 +2355,8 @@ pub struct CreateGroupModalView {
     selected: HashSet<String>,
     list_state: ListState,
     last_list_len: usize,
+    last_list_query: String,
+    last_search_query: String,
     was_open: bool,
     last_lang: Lang,
     _subscriptions: Vec<Subscription>,
@@ -2366,6 +2385,9 @@ impl CreateGroupModalView {
             if !store.read(cx).create_group_open {
                 this.was_open = false;
                 this.selected.clear();
+                this.last_search_query.clear();
+                this.last_list_query.clear();
+                this.last_list_len = 0;
             }
             cx.notify();
         }));
@@ -2376,6 +2398,14 @@ impl CreateGroupModalView {
                 }
             }),
         );
+        // Lọc tức thì khi đang gõ tiếng Việt IME (preedit không phát InputEvent::Change).
+        subs.push(cx.observe(&search_input, |this, inp, cx| {
+            let cur = inp.read(cx).value().to_string();
+            if cur != this.last_search_query {
+                this.last_search_query = cur;
+                cx.notify();
+            }
+        }));
 
         Self {
             store,
@@ -2384,6 +2414,8 @@ impl CreateGroupModalView {
             selected: HashSet::new(),
             list_state: ListState::new(0, ListAlignment::Top, px(400.0)),
             last_list_len: 0,
+            last_list_query: String::new(),
+            last_search_query: String::new(),
             was_open: false,
             last_lang: lang,
             _subscriptions: subs,
@@ -2478,6 +2510,8 @@ impl Render for CreateGroupModalView {
         let st_close_btn = self.store.clone();
 
         let list: AnyElement = if rows.is_empty() {
+            self.last_list_len = 0;
+            self.last_list_query = q_fold.clone();
             let empty_msg = if total_friends == 0 && friends_loading {
                 t(lang, "Đang tải danh sách bạn bè…", "Loading friends list…")
             } else if !q_fold.is_empty() {
@@ -2499,8 +2533,9 @@ impl Render for CreateGroupModalView {
                 .child(empty_msg)
                 .into_any_element()
         } else {
-            if self.last_list_len != rows.len() {
+            if self.last_list_len != rows.len() || self.last_list_query != q_fold {
                 self.last_list_len = rows.len();
+                self.last_list_query = q_fold.clone();
                 self.list_state.reset(rows.len());
             }
             let rows_rc = Rc::new(rows);
@@ -2884,6 +2919,8 @@ pub struct InviteMembersModalView {
     selected: HashSet<String>,
     list_state: ListState,
     last_list_len: usize,
+    last_list_query: String,
+    last_search_query: String,
     was_open: bool,
     last_lang: Lang,
     _subscriptions: Vec<Subscription>,
@@ -2905,6 +2942,9 @@ impl InviteMembersModalView {
             if !store.read(cx).invite_group_open {
                 this.was_open = false;
                 this.selected.clear();
+                this.last_search_query.clear();
+                this.last_list_query.clear();
+                this.last_list_len = 0;
             }
             cx.notify();
         }));
@@ -2915,6 +2955,14 @@ impl InviteMembersModalView {
                 }
             }),
         );
+        // Lọc tức thì khi đang gõ tiếng Việt IME (preedit không phát InputEvent::Change).
+        subs.push(cx.observe(&search_input, |this, inp, cx| {
+            let cur = inp.read(cx).value().to_string();
+            if cur != this.last_search_query {
+                this.last_search_query = cur;
+                cx.notify();
+            }
+        }));
 
         Self {
             store,
@@ -2922,6 +2970,8 @@ impl InviteMembersModalView {
             selected: HashSet::new(),
             list_state: ListState::new(0, ListAlignment::Top, px(400.0)),
             last_list_len: 0,
+            last_list_query: String::new(),
+            last_search_query: String::new(),
             was_open: false,
             last_lang: lang,
             _subscriptions: subs,
@@ -3003,6 +3053,8 @@ impl Render for InviteMembersModalView {
         let st_close_btn = self.store.clone();
 
         let list: AnyElement = if rows.is_empty() {
+            self.last_list_len = 0;
+            self.last_list_query = q_fold.clone();
             let empty_msg = if total_friends == 0 && friends_loading {
                 t(lang, "Đang tải danh sách bạn bè…", "Loading friends list…")
             } else if !q_fold.is_empty() {
@@ -3028,8 +3080,9 @@ impl Render for InviteMembersModalView {
                 .child(empty_msg)
                 .into_any_element()
         } else {
-            if self.last_list_len != rows.len() {
+            if self.last_list_len != rows.len() || self.last_list_query != q_fold {
                 self.last_list_len = rows.len();
+                self.last_list_query = q_fold.clone();
                 self.list_state.reset(rows.len());
             }
             let rows_rc = Rc::new(rows);

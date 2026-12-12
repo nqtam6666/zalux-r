@@ -108,9 +108,16 @@ pub fn is_other_thread(t: &api::Thread) -> bool {
     t.archived
 }
 
-/// Chuẩn hoá chữ thường + bỏ dấu tiếng Việt cơ bản cho tìm kiếm tên hội thoại trên sidebar/modal.
+/// Chuẩn hoá chữ thường + bỏ dấu tiếng Việt (hỗ trợ cả NFC lẫn NFD combining marks)
+/// cho tìm kiếm tên hội thoại/bạn bè trên sidebar và mọi hộp thoại modal.
 pub fn fold_vi_search(s: &str) -> String {
     s.chars()
+        .filter(|c| {
+            !matches!(
+                *c,
+                '\u{0300}'..='\u{036f}' | '\u{1ab0}'..='\u{1aff}' | '\u{1dc0}'..='\u{1dff}'
+            )
+        })
         .flat_map(|c| c.to_lowercase())
         .map(|c| match c {
             'à' | 'á' | 'ạ' | 'ả' | 'ã' | 'â' | 'ầ' | 'ấ' | 'ậ' | 'ẩ' | 'ẫ' | 'ă' | 'ằ' | 'ắ'
@@ -121,7 +128,7 @@ pub fn fold_vi_search(s: &str) -> String {
             | 'ợ' | 'ở' | 'ỡ' => 'o',
             'ù' | 'ú' | 'ụ' | 'ủ' | 'ũ' | 'ư' | 'ừ' | 'ứ' | 'ự' | 'ử' | 'ữ' => 'u',
             'ỳ' | 'ý' | 'ỵ' | 'ỷ' | 'ỹ' => 'y',
-            'đ' => 'd',
+            'đ' | 'ð' => 'd',
             other => other,
         })
         .collect()
@@ -561,6 +568,7 @@ pub struct SidebarView {
     phone_lookup_result: Option<api::UserProfileDetail>,
     phone_lookup_error: String,
     last_search_sync: String,
+    last_recalled_search: String,
     last_search_open: bool,
     last_filter_key: (bool, bool, bool, bool, Option<i64>),
     last_lang: Lang,
@@ -600,6 +608,14 @@ impl SidebarView {
             window,
             Self::on_search_input_event,
         ));
+        // Bắt thêm thay đổi văn bản trực tiếp trong lúc đang gõ IME tiếng Việt (preedit/marked text
+        // không phát `InputEvent::Change` nhưng vẫn cập nhật `state.value()` + gọi `cx.notify()`).
+        subscriptions.push(cx.observe(&search_input, |this, inp, cx| {
+            let val = inp.read(cx).value().to_string();
+            if val != this.last_search_sync {
+                this.apply_search_query_change(val, cx);
+            }
+        }));
         subscriptions.push(cx.subscribe_in(
             &recalled_search_input,
             window,
@@ -609,6 +625,13 @@ impl SidebarView {
                 }
             },
         ));
+        subscriptions.push(cx.observe(&recalled_search_input, |this, inp, cx| {
+            let val = inp.read(cx).value().to_string();
+            if val != this.last_recalled_search {
+                this.last_recalled_search = val;
+                cx.notify();
+            }
+        }));
 
         Self {
             store,
@@ -629,6 +652,7 @@ impl SidebarView {
             phone_lookup_result: None,
             phone_lookup_error: String::new(),
             last_search_sync: initial_search,
+            last_recalled_search: String::new(),
             last_search_open: initial_search_open,
             last_filter_key: (false, false, false, false, None),
             last_lang: lang,
@@ -696,53 +720,7 @@ impl SidebarView {
             }
             InputEvent::Change => {
                 let val = state.read(cx).value().to_string();
-                self.last_search_sync = val.clone();
-                self.search_cursor = 0;
-                if looks_like_phone_query(&val).as_deref() != Some(self.phone_lookup_query.as_str())
-                {
-                    self.phone_lookup_seq = self.phone_lookup_seq.wrapping_add(1);
-                    self.phone_lookup_query.clear();
-                    self.phone_lookup_loading = false;
-                    self.phone_lookup_result = None;
-                    self.phone_lookup_error.clear();
-                }
-                if let Some(auto_digits) = is_auto_phone_query(&val) {
-                    if self.phone_lookup_query != auto_digits {
-                        self.schedule_sidebar_phone_lookup(auto_digits, cx);
-                    }
-                }
-                let trimmed_empty = val.trim().is_empty();
-                if trimmed_empty {
-                    self.search_quick_targets.clear();
-                }
-                self.store.update(cx, |s, cx| {
-                    s.search = val.clone();
-                    if trimmed_empty {
-                        s.pin_check_query.clear();
-                        s.pin_matched_tids.clear();
-                        s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
-                    } else {
-                        s.search_open = true;
-                        s.search_msg_filter = None;
-                    }
-                    s.global_msg_search_limit = 20;
-                    cx.notify();
-                });
-                crate::app::social_actions::schedule_pin_search_verify(
-                    self.store.clone(),
-                    val.clone(),
-                    cx,
-                );
-                if trimmed_empty {
-                    self.search_seq = self.search_seq.wrapping_add(1);
-                    self.search_loading = false;
-                    self.store.update(cx, |s, cx| {
-                        s.global_msg_search_hits.clear();
-                        cx.notify();
-                    });
-                } else {
-                    self.trigger_global_msg_search(val, cx);
-                }
+                self.apply_search_query_change(val, cx);
             }
             InputEvent::PressEnter { .. } => {
                 // Nếu vừa gõ đúng mã PIN 4 chữ số trực tiếp trên thanh tìm kiếm → nhấn Enter mở ngay hội thoại ẩn.
@@ -1002,6 +980,55 @@ impl SidebarView {
     }
 
     /// Tự động tra cứu tài khoản Zalo theo SĐT sau debounce 320ms khi người dùng nhập đủ chữ số (chuẩn Zalo).
+    fn apply_search_query_change(&mut self, val: String, cx: &mut Context<Self>) {
+        self.last_search_sync = val.clone();
+        self.search_cursor = 0;
+        if looks_like_phone_query(&val).as_deref() != Some(self.phone_lookup_query.as_str()) {
+            self.phone_lookup_seq = self.phone_lookup_seq.wrapping_add(1);
+            self.phone_lookup_query.clear();
+            self.phone_lookup_loading = false;
+            self.phone_lookup_result = None;
+            self.phone_lookup_error.clear();
+        }
+        if let Some(auto_digits) = is_auto_phone_query(&val) {
+            if self.phone_lookup_query != auto_digits {
+                self.schedule_sidebar_phone_lookup(auto_digits, cx);
+            }
+        }
+        let trimmed_empty = val.trim().is_empty();
+        if trimmed_empty {
+            self.search_quick_targets.clear();
+        }
+        self.store.update(cx, |s, cx| {
+            s.search = val.clone();
+            if trimmed_empty {
+                s.pin_check_query.clear();
+                s.pin_matched_tids.clear();
+                s.pin_check_gen = s.pin_check_gen.wrapping_add(1);
+            } else {
+                s.search_open = true;
+                s.search_msg_filter = None;
+            }
+            s.global_msg_search_limit = 20;
+            cx.notify();
+        });
+        crate::app::social_actions::schedule_pin_search_verify(
+            self.store.clone(),
+            val.clone(),
+            cx,
+        );
+        if trimmed_empty {
+            self.search_seq = self.search_seq.wrapping_add(1);
+            self.search_loading = false;
+            self.store.update(cx, |s, cx| {
+                s.global_msg_search_hits.clear();
+                cx.notify();
+            });
+        } else {
+            self.trigger_global_msg_search(val, cx);
+        }
+    }
+
     fn schedule_sidebar_phone_lookup(&mut self, phone_digits: String, cx: &mut Context<Self>) {
         self.phone_lookup_seq = self.phone_lookup_seq.wrapping_add(1);
         let seq = self.phone_lookup_seq;
@@ -2615,12 +2642,14 @@ impl SidebarView {
         };
         matched_threads.sort_by_key(|th| search_thread_rank(th, &q));
 
+        let q_fold = fold_vi_search(&q);
         let matched_friends: Vec<&api::FriendItem> = if scope == 0 || scope == 1 {
             friends
                 .iter()
                 .filter(|f| {
-                    (f.name.to_lowercase().contains(&q)
-                        || f.zalo_name.to_lowercase().contains(&q)
+                    (fold_vi_search(&f.name).contains(&q_fold)
+                        || (!f.zalo_name.is_empty()
+                            && fold_vi_search(&f.zalo_name).contains(&q_fold))
                         || f.uid.contains(&q))
                         && !matched_threads.iter().any(|th| th.id == f.uid)
                         && !hidden_uids.contains(&f.uid)
@@ -6728,5 +6757,18 @@ mod tests {
             Some("84346849351")
         );
         assert_eq!(is_auto_phone_query("034684935"), None);
+    }
+
+    #[test]
+    fn fold_vi_search_handles_nfc_nfd_and_d_stroke() {
+        assert_eq!(fold_vi_search("Anh Tú Atus"), "anh tu atus");
+        assert_eq!(fold_vi_search("Đô La"), "do la");
+        assert_eq!(fold_vi_search("Mẹ Tú Tôm"), "me tu tom");
+        // NFD decomposed Vietnamese (`u` + combining acute, `o` + combining circumflex)
+        assert_eq!(fold_vi_search("Tu\u{0301}"), "tu");
+        assert_eq!(fold_vi_search("Đo\u{0302} La"), "do la");
+        assert!(fold_vi_search("Anh Tú Atus").contains(&fold_vi_search("tú")));
+        assert!(fold_vi_search("Anh Tú Atus").contains(&fold_vi_search("tu\u{0301}")));
+        assert!(fold_vi_search("Đô La").contains(&fold_vi_search("đô")));
     }
 }

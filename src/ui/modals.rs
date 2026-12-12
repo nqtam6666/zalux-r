@@ -294,6 +294,13 @@ impl GlobalModalsView {
                 }
             },
         ));
+        subs.push(cx.observe(&forward_search_input, |this, state, cx| {
+            let q = state.read(cx).value().to_string();
+            if this.forward_search_query != q {
+                this.forward_search_query = q;
+                cx.notify();
+            }
+        }));
 
         // Forward note Enter -> submit
         subs.push(cx.subscribe_in(
@@ -306,7 +313,7 @@ impl GlobalModalsView {
             },
         ));
 
-        // Poll question change -> re-evaluate submit enabled state
+        // Poll question change -> re-evaluate submit enabled state (kể cả khi đang IME preedit)
         subs.push(cx.subscribe_in(
             &poll_question_input,
             window,
@@ -316,6 +323,16 @@ impl GlobalModalsView {
                 }
             },
         ));
+        {
+            let mut prev_non_empty = false;
+            subs.push(cx.observe(&poll_question_input, move |_, inp, cx| {
+                let non_empty = !inp.read(cx).value().trim().is_empty();
+                if non_empty != prev_non_empty {
+                    prev_non_empty = non_empty;
+                    cx.notify();
+                }
+            }));
+        }
 
         // Poll detail add-option Enter -> submit
         subs.push(cx.subscribe_in(
@@ -387,6 +404,16 @@ impl GlobalModalsView {
                 _ => {}
             },
         ));
+        {
+            let mut prev_non_empty = false;
+            subs.push(cx.observe(&rem_create_input, move |_, inp, cx| {
+                let non_empty = !inp.read(cx).value().trim().is_empty();
+                if non_empty != prev_non_empty {
+                    prev_non_empty = non_empty;
+                    cx.notify();
+                }
+            }));
+        }
         subs.push(cx.subscribe_in(
             &todo_create_input,
             window,
@@ -396,6 +423,16 @@ impl GlobalModalsView {
                 _ => {}
             },
         ));
+        {
+            let mut prev_non_empty = false;
+            subs.push(cx.observe(&todo_create_input, move |_, inp, cx| {
+                let non_empty = !inp.read(cx).value().trim().is_empty();
+                if non_empty != prev_non_empty {
+                    prev_non_empty = non_empty;
+                    cx.notify();
+                }
+            }));
+        }
         subs.push(cx.subscribe_in(
             &atg_search_input,
             window,
@@ -409,6 +446,13 @@ impl GlobalModalsView {
                 }
             },
         ));
+        subs.push(cx.observe(&atg_search_input, |this, state, cx| {
+            let q = state.read(cx).value().to_string();
+            if this.atg_search_query != q {
+                this.atg_search_query = q;
+                cx.notify();
+            }
+        }));
 
         Self {
             store,

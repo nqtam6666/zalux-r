@@ -63,6 +63,7 @@ pub struct ChatPaneView {
     chat_search_input: Entity<InputState>,
     list_state: ListState,
     search_list_open: bool,
+    last_chat_search_query: String,
     pinned_expanded: bool,
     last_search_open: bool,
     last_active_tid: Option<String>,
@@ -185,6 +186,7 @@ impl ChatPaneView {
             |this, input, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => {
                     let q = input.read(cx).value().to_string();
+                    this.last_chat_search_query = q.clone();
                     this.search_list_open = !q.trim().is_empty();
                     chat_actions::run_chat_search(this.store.clone(), q, cx);
                 }
@@ -196,6 +198,14 @@ impl ChatPaneView {
             },
         );
         subscriptions.push(sub_input);
+        subscriptions.push(cx.observe(&chat_search_input, |this, input, cx| {
+            let q = input.read(cx).value().to_string();
+            if q != this.last_chat_search_query {
+                this.last_chat_search_query = q.clone();
+                this.search_list_open = !q.trim().is_empty();
+                chat_actions::run_chat_search(this.store.clone(), q, cx);
+            }
+        }));
 
         // Phản ứng với sự kiện cuộn & cập nhật từ AppStore
         let sub_store_events = cx.subscribe(&store, |this, store, event: &AppEvent, cx| match event {
@@ -239,6 +249,7 @@ impl ChatPaneView {
             chat_search_input,
             list_state,
             search_list_open: false,
+            last_chat_search_query: String::new(),
             pinned_expanded: false,
             last_search_open: false,
             last_active_tid: None,
@@ -262,6 +273,7 @@ impl ChatPaneView {
             self.last_active_tid = active;
             self.pinned_expanded = false;
             self.search_list_open = false;
+            self.last_chat_search_query.clear();
             self.is_scrolled_up = false;
             self.prev_entry_count = 0;
             self.prev_has_older = false;
