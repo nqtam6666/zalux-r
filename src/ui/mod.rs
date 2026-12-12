@@ -288,6 +288,8 @@ impl RootShell {
                     || s.forward_batch.is_some()
                     || s.forward_media.is_some()
                     || s.poll_modal_open
+                    || s.reminder_modal_open
+                    || s.todo_modal_open
                     || s.poll_detail_modal.is_some()
                     || s.hide_conv_for.is_some()
                     || s.confirm_thread_act.is_some()

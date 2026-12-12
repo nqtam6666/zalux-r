@@ -19,10 +19,10 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AsyncApp, BoxShadow, Context, ElementId, Entity, Focusable, FontWeight, Hsla,
-    ImageSource, MouseButton, ObjectFit, ScrollStrategy, SharedString, Subscription,
-    ScrollHandle, UniformListScrollHandle, WeakEntity, Window, div, img, point, px, relative,
-    uniform_list,
+    Animation, AnimationExt as _, AnyElement, App, AsyncApp, BoxShadow, Context, ElementId, Entity,
+    Focusable, FontWeight, Hsla, ImageSource, MouseButton, ObjectFit, ScrollHandle, ScrollStrategy,
+    SharedString, Subscription, UniformListScrollHandle, WeakEntity, Window, deferred, div, img,
+    point, px, relative, uniform_list,
 };
 use gpui_component::Sizable as _;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -1566,28 +1566,110 @@ impl SidebarView {
                 ));
             }
 
-            let filter_lit = filter_open || only_unread || only_groups || active_label.is_some();
+            let has_active_filter = only_unread || only_groups || active_label.is_some();
+            let filter_lit = filter_open || has_active_filter;
+            let active_label_obj = active_label.and_then(|lid| labels.iter().find(|l| l.id == lid));
+            let (filter_btn_label, active_tint) = if let Some(lb) = active_label_obj {
+                (lb.text.clone(), parse_hex_color(&lb.color, pal.accent))
+            } else if only_unread && only_groups {
+                (t(lang, "Chưa đọc·Nhóm", "Unread·Grp").to_string(), pal.accent)
+            } else if only_unread {
+                (t(lang, "Chưa đọc", "Unread").to_string(), pal.accent)
+            } else if only_groups {
+                (t(lang, "Nhóm", "Groups").to_string(), pal.accent)
+            } else {
+                (t(lang, "Phân loại", "Filter").to_string(), pal.accent)
+            };
+            let mut active_bg = active_tint;
+            active_bg.a = if pal.is_dark { 0.22 } else { 0.14 };
+            let mut active_bd = active_tint;
+            active_bd.a = 0.44;
+            let filter_fg = if has_active_filter {
+                if pal.is_dark { hex(0xf3f8ff) } else { active_tint }
+            } else if filter_open {
+                pal.accent_fg
+            } else {
+                pal.muted
+            };
+            let tooltip_text = if has_active_filter {
+                if lang.is_en() {
+                    format!("Filtering: {filter_btn_label} (click × to clear)")
+                } else {
+                    format!("Đang lọc: {filter_btn_label} (bấm × để xoá lọc)")
+                }
+            } else {
+                t(lang, "Phân loại & lọc hội thoại", "Filter & labels").to_string()
+            };
+
             let st_f = self.store.clone();
+            let st_f_clear = self.store.clone();
+            let left_icon_slot: AnyElement = if has_active_filter {
+                div()
+                    .id("side-filter-quick-clear")
+                    .size(px(18.0))
+                    .rounded_full()
+                    .bg(active_tint)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .cursor_pointer()
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(t(lang, "Xoá nhanh bộ lọc", "Clear active filter"))
+                            .build(window, cx)
+                    })
+                    .hover(|s| s.opacity(0.82))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_f_clear.update(cx, |s, cx| {
+                            s.only_unread = false;
+                            s.only_groups = false;
+                            s.label_filter = None;
+                            s.side_filter_open = false;
+                            cx.notify();
+                        });
+                    })
+                    .child(icon(IconKind::Close, 10.0, hex(0xffffff)))
+                    .into_any_element()
+            } else {
+                div()
+                    .size(px(18.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .flex_shrink_0()
+                    .child(icon(
+                        IconKind::Filter,
+                        13.0,
+                        if filter_open { pal.accent_fg } else { pal.muted },
+                    ))
+                    .into_any_element()
+            };
+
             let filter_btn = div()
                 .id("side-filter-toggle")
+                .w(px(96.0))
                 .h(px(28.0))
+                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(4.0))
-                .px(px(9.0))
+                .gap(px(5.0))
+                .px(px(6.0))
                 .rounded_full()
-                .tooltip(move |window, cx| {
-                    Tooltip::new(t(lang, "Phân loại & lọc hội thoại", "Filter & labels"))
-                        .build(window, cx)
-                })
-                .bg(if filter_lit {
+                .tooltip(move |window, cx| Tooltip::new(tooltip_text.clone()).build(window, cx))
+                .bg(if has_active_filter {
+                    active_bg
+                } else if filter_open {
                     pal.accent_soft
                 } else {
                     gpui::transparent_black()
                 })
                 .border_1()
-                .border_color(if filter_lit {
-                    hexa(0x0b7cff, 0.26)
+                .border_color(if has_active_filter {
+                    active_bd
+                } else if filter_open {
+                    hexa(0x0b7cff, 0.28)
                 } else {
                     gpui::transparent_black()
                 })
@@ -1597,9 +1679,15 @@ impl SidebarView {
                 } else {
                     FontWeight::MEDIUM
                 })
-                .text_color(if filter_lit { pal.accent_fg } else { pal.muted })
+                .text_color(filter_fg)
                 .cursor_pointer()
-                .hover(move |s| s.bg(pal.surface2).text_color(pal.text))
+                .hover(move |s| {
+                    if has_active_filter {
+                        s.opacity(0.92)
+                    } else {
+                        s.bg(pal.surface2).text_color(pal.text)
+                    }
+                })
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
                     st_f.update(cx, |s, cx| {
@@ -1607,12 +1695,14 @@ impl SidebarView {
                         cx.notify();
                     });
                 })
-                .child(icon(
-                    IconKind::Filter,
-                    13.0,
-                    if filter_lit { pal.accent_fg } else { pal.muted },
-                ))
-                .child(t(lang, "Phân loại", "Filter"));
+                .child(left_icon_slot)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .child(filter_btn_label),
+                );
 
             let mut tabs_row = div()
                 .w_full()
@@ -1654,36 +1744,41 @@ impl SidebarView {
 
             tabs_row = tabs_row.child(div().flex_1()).child(filter_btn);
             head = head.child(tabs_row);
+        }
 
-            // Thanh chip lọc (Tất cả + Chưa đọc + Nhóm + Thẻ phân loại + Quản lý thẻ)
-            if filter_open || only_unread || only_groups || active_label.is_some() {
-                let st_all = self.store.clone();
-                let all_on = !only_unread && !only_groups && active_label.is_none();
-                let mut filter_chips = div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(5.0))
-                    .pt(px(2.0))
-                    .child(filter_chip_el(
-                        "filter-chip-all",
-                        t(lang, "Tất cả", "All"),
-                        None,
-                        all_on,
-                        pal,
-                        move |_, cx| {
-                            st_all.update(cx, |s, cx| {
-                                s.only_unread = false;
-                                s.only_groups = false;
-                                s.label_filter = None;
-                                cx.notify();
-                            });
-                        },
-                    ));
+        // Dropdown Phân loại nổi trên lớp overlay (`deferred` priority 35 + `.occlude()`, 0 layout shift):
+        // Tách rõ 3 tầng: (1) Lọc nhanh, (2) Thẻ phân loại, (3) Footer Quản lý thẻ phân loại.
+        let filter_overlay: Option<AnyElement> = if !in_search_mode && filter_open {
+            let st_backdrop = self.store.clone();
+            let st_all = self.store.clone();
+            let st_unr = self.store.clone();
+            let st_grp_f = self.store.clone();
+            let st_mgr = self.store.clone();
+            let all_on = !only_unread && !only_groups && active_label.is_none();
 
-                let st_unr = self.store.clone();
-                filter_chips = filter_chips.child(filter_chip_el(
+            let quick_row = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.0))
+                .child(filter_chip_el(
+                    "filter-chip-all",
+                    t(lang, "Tất cả", "All"),
+                    None,
+                    all_on,
+                    pal,
+                    move |_, cx| {
+                        st_all.update(cx, |s, cx| {
+                            s.only_unread = false;
+                            s.only_groups = false;
+                            s.label_filter = None;
+                            s.side_filter_open = false;
+                            cx.notify();
+                        });
+                    },
+                ))
+                .child(filter_chip_el(
                     "filter-chip-unread",
                     t(lang, "Chưa đọc", "Unread"),
                     None,
@@ -1695,10 +1790,8 @@ impl SidebarView {
                             cx.notify();
                         });
                     },
-                ));
-
-                let st_grp_f = self.store.clone();
-                filter_chips = filter_chips.child(filter_chip_el(
+                ))
+                .child(filter_chip_el(
                     "filter-chip-groups",
                     t(lang, "Nhóm", "Groups"),
                     None,
@@ -1712,70 +1805,221 @@ impl SidebarView {
                     },
                 ));
 
+            let mut labels_list = div()
+                .id("side-filter-labels-scroll")
+                .w_full()
+                .max_h(px(210.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(3.0));
+
+            if labels.is_empty() {
+                labels_list = labels_list.child(
+                    div()
+                        .py(px(10.0))
+                        .px(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(pal.muted)
+                        .child(t(
+                            lang,
+                            "Chưa có thẻ phân loại nào",
+                            "No classification labels yet",
+                        )),
+                );
+            } else {
                 for lb in &labels {
                     let lid = lb.id;
                     let lb_on = active_label == Some(lid);
                     let dot_color = parse_hex_color(&lb.color, pal.accent);
                     let st_lb = self.store.clone();
-                    filter_chips = filter_chips.child(filter_chip_el(
-                        ElementId::Name(SharedString::from(format!("filter-chip-lb-{lid}"))),
-                        lb.text.clone(),
-                        Some(dot_color),
-                        lb_on,
-                        pal,
-                        move |_, cx| {
-                            st_lb.update(cx, |s, cx| {
-                                s.label_filter = if s.label_filter == Some(lid) {
-                                    None
-                                } else {
-                                    Some(lid)
-                                };
-                                cx.notify();
-                            });
-                        },
-                    ));
+                    let mut row_bg = dot_color;
+                    row_bg.a = if pal.is_dark { 0.18 } else { 0.12 };
+                    labels_list = labels_list.child(
+                        div()
+                            .id(ElementId::Name(SharedString::from(format!(
+                                "filter-dd-lb-{lid}"
+                            ))))
+                            .w_full()
+                            .px(px(9.0))
+                            .py(px(7.0))
+                            .rounded(px(8.0))
+                            .bg(if lb_on {
+                                row_bg
+                            } else {
+                                gpui::transparent_black()
+                            })
+                            .flex()
+                            .items_center()
+                            .gap(px(9.0))
+                            .cursor_pointer()
+                            .hover(move |s| {
+                                s.bg(if lb_on { row_bg } else { pal.surface2 })
+                            })
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                st_lb.update(cx, |s, cx| {
+                                    s.label_filter = if s.label_filter == Some(lid) {
+                                        None
+                                    } else {
+                                        Some(lid)
+                                    };
+                                    s.side_filter_open = false;
+                                    cx.notify();
+                                });
+                            })
+                            .child(
+                                div()
+                                    .size(px(9.0))
+                                    .rounded_full()
+                                    .bg(dot_color)
+                                    .flex_shrink_0(),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(12.5))
+                                    .font_weight(if lb_on {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(pal.text)
+                                    .truncate()
+                                    .child(lb.text.clone()),
+                            )
+                            .when(lb_on, |el| {
+                                el.child(icon(IconKind::Check, 13.0, dot_color))
+                            }),
+                    );
                 }
+            }
 
-                // Nút Quản lý phân loại (Tạo / Đổi tên / Đổi màu / Xoá thẻ theo API gốc Zalo)
-                let st_mgr = self.store.clone();
-                filter_chips = filter_chips.child(
+            let footer_mgr = div()
+                .id("filter-dd-manage-labels")
+                .w_full()
+                .px(px(12.0))
+                .py(px(9.0))
+                .border_t_1()
+                .border_color(pal.border)
+                .bg(pal.surface2)
+                .flex()
+                .items_center()
+                .gap(px(8.0))
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.surface3))
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    st_mgr.update(cx, |s, cx| {
+                        s.side_filter_open = false;
+                        s.label_manager_open = true;
+                        cx.notify();
+                    });
+                })
+                .child(icon(IconKind::Edit, 13.0, pal.accent_fg))
+                .child(
                     div()
-                        .id("filter-chip-manage-labels")
-                        .flex()
-                        .items_center()
-                        .gap(px(4.0))
-                        .px(px(8.0))
-                        .py(px(3.5))
-                        .rounded_full()
-                        .bg(pal.surface2)
-                        .border_1()
-                        .border_color(pal.border)
-                        .text_size(px(11.5))
+                        .flex_1()
+                        .text_size(px(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(pal.accent_fg)
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(pal.accent_soft).border_color(pal.accent))
-                        .tooltip(move |window, cx| {
-                            Tooltip::new(t(
-                                lang,
-                                "Quản lý thẻ phân loại (Thêm / Sửa / Xoá)",
-                                "Manage labels (Create / Rename / Delete)",
-                            ))
-                            .build(window, cx)
-                        })
-                        .on_click(move |_, _, cx| {
-                            cx.stop_propagation();
-                            st_mgr.update(cx, |s, cx| {
-                                s.label_manager_open = true;
-                                cx.notify();
-                            });
-                        })
-                        .child(icon(IconKind::Edit, 11.0, pal.accent_fg))
-                        .child(t(lang, "Quản lý", "Manage")),
+                        .child(t(lang, "Quản lý thẻ phân loại", "Manage labels")),
+                )
+                .child(icon(IconKind::ChevronRight, 12.0, pal.muted));
+
+            let dropdown_card = div()
+                .id("side-filter-dropdown-card")
+                .absolute()
+                .top(px(90.0))
+                .left(px(10.0))
+                .right(px(10.0))
+                .rounded(px(12.0))
+                .bg(pal.glass)
+                .border_1()
+                .border_color(pal.border_strong)
+                .shadow_lg()
+                .overflow_hidden()
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .px(px(11.0))
+                        .pt(px(10.0))
+                        .pb(px(9.0))
+                        .border_b_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.muted)
+                                .child(t(lang, "Lọc nhanh", "Quick filters")),
+                        )
+                        .child(quick_row),
+                )
+                .child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(8.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(5.0))
+                        .child(
+                            div()
+                                .px(px(4.0))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(pal.muted)
+                                .child(t(lang, "Thẻ phân loại", "Labels")),
+                        )
+                        .child(labels_list),
+                )
+                .child(footer_mgr)
+                .with_animation(
+                    "side-filter-dropdown-enter",
+                    Animation::new(Duration::from_millis(180))
+                        .with_easing(|t| 1.0 - (1.0 - t).powi(4)),
+                    |el, delta| el.opacity(delta).mt(px((1.0 - delta) * -6.0)),
                 );
-                head = head.child(filter_chips);
-            }
-        }
+
+            Some(
+                deferred(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .right_0()
+                        .bottom_0()
+                        .child(
+                            div()
+                                .id("side-filter-backdrop")
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .right_0()
+                                .bottom_0()
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    st_backdrop.update(cx, |s, cx| {
+                                        s.side_filter_open = false;
+                                        cx.notify();
+                                    });
+                                }),
+                        )
+                        .child(dropdown_card),
+                )
+                .with_priority(35)
+                .into_any_element(),
+            )
+        } else {
+            None
+        };
 
         // --- Thân danh sách: Search Mode HOẶC danh sách hội thoại ảo hoá ---
         let body: AnyElement = if in_search_mode {
@@ -1911,6 +2155,7 @@ impl SidebarView {
         };
 
         div()
+            .relative()
             .flex_1()
             .min_h_0()
             .w_full()
@@ -1918,6 +2163,7 @@ impl SidebarView {
             .flex_col()
             .child(head)
             .child(body)
+            .when_some(filter_overlay, |el, ov| el.child(ov))
             .into_any_element()
     }
 

@@ -105,10 +105,21 @@ pub struct GlobalModalsView {
     forward_search_input: Entity<InputState>,
     forward_note_input: Entity<InputState>,
     forward_search_query: String,
+    forward_scope: usize,
     forward_picked: Vec<String>,
     forward_last_key: String,
     forward_list_state: ListState,
     forward_list_count: usize,
+    // CreateReminderModal & CreateTodoModal
+    rem_create_input: Entity<InputState>,
+    rem_create_delay_mins: i64,
+    rem_create_was_open: bool,
+    todo_create_input: Entity<InputState>,
+    todo_create_was_open: bool,
+    // AddToGroupModal
+    atg_search_input: Entity<InputState>,
+    atg_search_query: String,
+    atg_last_uid: String,
     // CreatePollModal
     poll_question_input: Entity<InputState>,
     poll_option_inputs: Vec<Entity<InputState>>,
@@ -210,6 +221,17 @@ impl GlobalModalsView {
                 "Enter label name…",
             ))
         });
+        let rem_create_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(lang, "Nhập nội dung nhắc hẹn…", "Enter reminder content…"))
+        });
+        let todo_create_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t(lang, "Nhập nội dung công việc…", "Enter task description…"))
+        });
+        let atg_search_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t(lang, "Tìm nhóm…", "Search groups…"))
+        });
 
         let mut subs = Vec::new();
         subs.push(cx.observe(&store, |this, store, cx| {
@@ -222,6 +244,16 @@ impl GlobalModalsView {
             }
             if !s.poll_modal_open {
                 this.poll_was_open = false;
+            }
+            if !s.reminder_modal_open {
+                this.rem_create_was_open = false;
+            }
+            if !s.todo_modal_open {
+                this.todo_create_was_open = false;
+            }
+            if s.add_to_group_for.is_none() {
+                this.atg_last_uid.clear();
+                this.atg_search_query.clear();
             }
             if s.poll_detail_modal.is_none() {
                 this.pd_poll_id = 0;
@@ -346,16 +378,56 @@ impl GlobalModalsView {
                 }
             },
         ));
+        subs.push(cx.subscribe_in(
+            &rem_create_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.submit_create_reminder(window, cx),
+                _ => {}
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &todo_create_input,
+            window,
+            |this, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.submit_create_todo(window, cx),
+                _ => {}
+            },
+        ));
+        subs.push(cx.subscribe_in(
+            &atg_search_input,
+            window,
+            |this, state, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    let q = state.read(cx).value().to_string();
+                    if this.atg_search_query != q {
+                        this.atg_search_query = q;
+                        cx.notify();
+                    }
+                }
+            },
+        ));
 
         Self {
             store,
             forward_search_input,
             forward_note_input,
             forward_search_query: String::new(),
+            forward_scope: 0,
             forward_picked: Vec::new(),
             forward_last_key: String::new(),
             forward_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
             forward_list_count: 0,
+            rem_create_input,
+            rem_create_delay_mins: 60,
+            rem_create_was_open: false,
+            todo_create_input,
+            todo_create_was_open: false,
+            atg_search_input,
+            atg_search_query: String::new(),
+            atg_last_uid: String::new(),
             poll_question_input,
             poll_option_inputs: vec![opt1, opt2],
             poll_option_subs,
@@ -423,9 +495,42 @@ impl GlobalModalsView {
         }
         self.forward_picked.clear();
         self.forward_search_query.clear();
+        self.forward_scope = 0;
         self.forward_search_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
         self.forward_note_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+    }
+
+    fn submit_create_reminder(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = self.rem_create_input.read(cx).value().trim().to_string();
+        if title.is_empty() {
+            return;
+        }
+        let delay = self.rem_create_delay_mins.max(1);
+        self.store.update(cx, |s, cx| {
+            s.reminder_title = title;
+            s.reminder_delay_mins = delay;
+            s.reminder_modal_open = false;
+            cx.notify();
+        });
+        social_actions::reminder_now(self.store.clone(), cx);
+        self.rem_create_input
+            .update(cx, |inp, cx| inp.set_value("", window, cx));
+    }
+
+    fn submit_create_todo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let content = self.todo_create_input.read(cx).value().trim().to_string();
+        if content.is_empty() {
+            return;
+        }
+        let tid = self.store.read(cx).active.clone();
+        self.store.update(cx, |s, cx| {
+            s.todo_modal_open = false;
+            cx.notify();
+        });
+        social_actions::todo_create_now(self.store.clone(), content, tid, cx);
+        self.todo_create_input
             .update(cx, |inp, cx| inp.set_value("", window, cx));
     }
 
@@ -572,7 +677,8 @@ impl GlobalModalsView {
         }
 
         let q = self.forward_search_query.trim().to_lowercase();
-        let (snippet, targets, zalo_names) = {
+        let fwd_scope = self.forward_scope;
+        let (snippet, targets, picked_threads, zalo_names) = {
             let s = self.store.read(cx);
             let exclude_tid = if let Some(ref m) = forward_media {
                 m.thread_id.as_str()
@@ -610,6 +716,11 @@ impl GlobalModalsView {
                 .threads
                 .iter()
                 .filter(|t| t.id != exclude_tid && !t.oa)
+                .filter(|t| match fwd_scope {
+                    1 => !t.group,
+                    2 => t.group,
+                    _ => true,
+                })
                 .filter(|t| {
                     if crate::ui::sidebar::thread_matches_search_query(t, &q, false) {
                         return true;
@@ -623,7 +734,12 @@ impl GlobalModalsView {
                 })
                 .cloned()
                 .collect();
-            (snippet, targets, zalo_names)
+            let picked_threads: Vec<api::Thread> = self
+                .forward_picked
+                .iter()
+                .filter_map(|pid| s.threads.iter().find(|t| &t.id == pid).cloned())
+                .collect();
+            (snippet, targets, picked_threads, zalo_names)
         };
 
         let is_multi = forward_media.is_none() && indices.len() > 1;
@@ -778,8 +894,167 @@ impl GlobalModalsView {
             t(lang, "Chia sẻ", "Share").to_string()
         };
 
+        let mut scope_pills = div().flex().items_center().gap(px(5.0));
+        for (idx_sc, vi_sc, en_sc) in [
+            (0usize, "Tất cả", "All"),
+            (1, "Cá nhân", "Direct"),
+            (2, "Nhóm", "Groups"),
+        ] {
+            let on = fwd_scope == idx_sc;
+            let view_sc = cx.entity().clone();
+            scope_pills = scope_pills.child(
+                div()
+                    .id(SharedString::from(format!("fwd-scope-{idx_sc}")))
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded_full()
+                    .bg(if on { pal.accent_soft } else { pal.surface2 })
+                    .border_1()
+                    .border_color(if on { pal.accent } else { pal.border })
+                    .text_size(px(11.5))
+                    .font_weight(if on {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if on { pal.accent_fg } else { pal.text2 })
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| {
+                        view_sc.update(cx, |this, cx| {
+                            this.forward_scope = idx_sc;
+                            cx.notify();
+                        });
+                    })
+                    .child(t(lang, vi_sc, en_sc)),
+            );
+        }
+
+        let mut picked_col = div()
+            .id("fwd-picked-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(5.0));
+        if picked_threads.is_empty() {
+            picked_col = picked_col.child(
+                div()
+                    .py(px(28.0))
+                    .px(px(8.0))
+                    .text_center()
+                    .text_size(px(12.0))
+                    .text_color(pal.muted)
+                    .child(t(
+                        lang,
+                        "Chọn hội thoại ở danh sách bên trái",
+                        "Select recipients on the left",
+                    )),
+            );
+        } else {
+            for th in &picked_threads {
+                let rm_id = th.id.clone();
+                let view_rm = cx.entity().clone();
+                let av_sm = render_avatar(&self.store, &th.avatar, &th.name, 24.0, false, pal, cx);
+                picked_col = picked_col.child(
+                    div()
+                        .id(SharedString::from(format!("fwd-sel-{}", th.id)))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(av_sm)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text)
+                                .truncate()
+                                .child(th.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(SharedString::from(format!("fwd-sel-rm-{}", th.id)))
+                                .size(px(20.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    let id_rm = rm_id.clone();
+                                    view_rm.update(cx, |this, cx| {
+                                        this.forward_picked.retain(|x| x != &id_rm);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(icon(IconKind::Close, 11.0, pal.muted)),
+                        ),
+                );
+            }
+        }
+
+        let view_clr_hdr = cx.entity().clone();
+        let right_panel = div()
+            .w(px(220.0))
+            .flex_shrink_0()
+            .pl(px(12.0))
+            .border_l_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text2)
+                            .child(format!(
+                                "{} ({selected_count})",
+                                t(lang, "Đã chọn", "Selected")
+                            )),
+                    )
+                    .when(selected_count > 0, |el| {
+                        el.child(
+                            div()
+                                .id("fwd-right-clear")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .text_size(px(11.0))
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.accent_soft))
+                                .on_click(move |_, _, cx| {
+                                    view_clr_hdr.update(cx, |this, cx| {
+                                        this.forward_picked.clear();
+                                        cx.notify();
+                                    });
+                                })
+                                .child(t(lang, "Xoá hết", "Clear")),
+                        )
+                    }),
+            )
+            .child(picked_col);
+
         let card = div()
-            .w(px(460.0))
+            .w(px(660.0))
+            .max_w(px(680.0))
             .rounded(px(14.0))
             .bg(pal.glass)
             .border_1()
@@ -815,8 +1090,24 @@ impl GlobalModalsView {
                             .text_color(pal.muted)
                             .child(snippet),
                     )
-                    .child(Input::new(&self.forward_search_input).cleanable(true))
-                    .child(list_el)
+                    .child(
+                        div()
+                            .h(px(330.0))
+                            .flex()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w(px(0.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .child(Input::new(&self.forward_search_input).cleanable(true))
+                                    .child(scope_pills)
+                                    .child(list_el),
+                            )
+                            .child(right_panel),
+                    )
                     .child(Input::new(&self.forward_note_input))
                     .child(
                         div()
@@ -2408,22 +2699,41 @@ impl GlobalModalsView {
     // 6. AddToGroupModal
     // -----------------------------------------------------------------------
     fn render_add_to_group_modal(
-        &self,
+        &mut self,
         uid: String,
         lang: Lang,
         pal: Palette,
-        cx: &mut App,
+        window: &mut Window,
+        cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (groups, user_name) = {
+        if self.atg_last_uid != uid {
+            self.atg_last_uid = uid.clone();
+            self.atg_search_query.clear();
+            let inp = self.atg_search_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                inp.update(cx, |st, cx| st.set_value("", window, cx));
+            });
+        }
+        let q_fold = crate::ui::sidebar::fold_vi_search(self.atg_search_query.trim());
+        let (groups, user_name, has_any_group) = {
             let s = self.store.read(cx);
-            let groups: Vec<api::Thread> = s.threads.iter().filter(|t| t.group).cloned().collect();
+            let all_groups: Vec<api::Thread> =
+                s.threads.iter().filter(|t| t.group).cloned().collect();
+            let has_any = !all_groups.is_empty();
+            let groups: Vec<api::Thread> = all_groups
+                .into_iter()
+                .filter(|g| {
+                    q_fold.is_empty()
+                        || crate::ui::sidebar::fold_vi_search(&g.name).contains(&q_fold)
+                })
+                .collect();
             let nm = s
                 .threads
                 .iter()
                 .find(|t| t.id == uid)
                 .map(|t| t.name.clone())
                 .unwrap_or_else(|| uid.clone());
-            (groups, nm)
+            (groups, nm, has_any)
         };
         let title = if lang.is_en() {
             format!("Add {user_name} to a group")
@@ -2433,24 +2743,29 @@ impl GlobalModalsView {
 
         let mut list = div()
             .id("atg-list-scroll")
-            .max_h(px(300.0))
+            .h(px(300.0))
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(5.0));
 
         if groups.is_empty() {
+            let empty_txt = if !has_any_group {
+                t(
+                    lang,
+                    "Bạn chưa có nhóm chat nào. Hãy tạo nhóm mới.",
+                    "You don't have any group chats yet. Create a new one.",
+                )
+            } else {
+                t(lang, "Không tìm thấy nhóm phù hợp", "No matching groups")
+            };
             list = list.child(
                 div()
-                    .py(px(24.0))
+                    .py(px(28.0))
                     .text_center()
                     .text_size(px(12.5))
                     .text_color(pal.muted)
-                    .child(t(
-                        lang,
-                        "Bạn chưa có nhóm chat nào. Hãy tạo nhóm mới.",
-                        "You don't have any group chats yet. Create a new one.",
-                    )),
+                    .child(empty_txt),
             );
         } else {
             for (gi, g) in groups.iter().enumerate() {
@@ -2550,7 +2865,8 @@ impl GlobalModalsView {
                     .p(px(16.0))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(10.0))
+                    .child(Input::new(&self.atg_search_input).cleanable(true))
                     .child(list)
                     .child(
                         div()
@@ -2585,6 +2901,373 @@ impl GlobalModalsView {
             move |_, cx| {
                 st2.update(cx, |s, cx| {
                     s.add_to_group_for = None;
+                    cx.notify();
+                });
+            },
+            card,
+        )
+    }
+
+    fn render_create_reminder_modal(
+        &mut self,
+        lang: Lang,
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !self.rem_create_was_open {
+            self.rem_create_was_open = true;
+            self.rem_create_delay_mins = 60;
+            let inp = self.rem_create_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                inp.update(cx, |st, cx| st.set_value("", window, cx));
+            });
+        }
+
+        let content_val = self.rem_create_input.read(cx).value().trim().to_string();
+        let can_submit = !content_val.is_empty();
+        let due_preview = fmt_time(now_ms() + self.rem_create_delay_mins * 60_000);
+        let thread_name = self
+            .store
+            .read(cx)
+            .active_thread()
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+
+        let mut presets = div().flex().flex_wrap().gap(px(6.0));
+        for (vi_l, en_l, mins) in [
+            ("+15 phút", "+15 min", 15i64),
+            ("+30 phút", "+30 min", 30),
+            ("+1 giờ", "+1 hour", 60),
+            ("+3 giờ", "+3 hours", 180),
+            ("Ngày mai (+24h)", "Tomorrow (+24h)", 1440),
+        ] {
+            let on = self.rem_create_delay_mins == mins;
+            let view_p = cx.entity().clone();
+            presets = presets.child(
+                div()
+                    .id(SharedString::from(format!("crm-preset-{mins}")))
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .rounded_full()
+                    .bg(if on { pal.accent_soft } else { pal.surface2 })
+                    .border_1()
+                    .border_color(if on { pal.accent } else { pal.border })
+                    .text_size(px(12.0))
+                    .font_weight(if on {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if on { pal.accent_fg } else { pal.text2 })
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(if on { pal.accent_soft } else { pal.surface3 }))
+                    .on_click(move |_, _, cx| {
+                        view_p.update(cx, |this, cx| {
+                            this.rem_create_delay_mins = mins;
+                            cx.notify();
+                        });
+                    })
+                    .child(t(lang, vi_l, en_l)),
+            );
+        }
+
+        let st_c1 = self.store.clone();
+        let st_c2 = self.store.clone();
+        let st_c3 = self.store.clone();
+        let view_sub = cx.entity().clone();
+
+        let card = div()
+            .w(px(460.0))
+            .rounded(px(14.0))
+            .bg(pal.glass)
+            .border_1()
+            .border_color(pal.border_strong)
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(modal_header(
+                t(lang, "Tạo nhắc hẹn mới", "Create new reminder"),
+                pal,
+                move |_, cx| {
+                    st_c1.update(cx, |s, cx| {
+                        s.reminder_modal_open = false;
+                        cx.notify();
+                    });
+                },
+            ))
+            .child(
+                div()
+                    .p(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .when(!thread_name.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(pal.muted)
+                                .child(icon(IconKind::Clock, 13.0, pal.amber))
+                                .child(format!(
+                                    "{}: {thread_name}",
+                                    t(lang, "Hội thoại", "Conversation")
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text2)
+                                    .child(t(lang, "Nội dung nhắc hẹn", "Reminder content")),
+                            )
+                            .child(Input::new(&self.rem_create_input).cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text2)
+                                    .child(t(lang, "Thời gian nhắc", "Remind after")),
+                            )
+                            .child(presets)
+                            .child(
+                                div()
+                                    .px(px(10.0))
+                                    .py(px(7.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.surface2)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(12.0))
+                                    .text_color(pal.text2)
+                                    .child(icon(IconKind::Bell, 13.0, pal.accent_fg))
+                                    .child(format!(
+                                        "{}: {due_preview}",
+                                        t(lang, "Sẽ nhắc lúc", "Scheduled for")
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .pt(px(10.0))
+                            .border_t_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(action_btn(
+                                "crm-cancel",
+                                t(lang, "Huỷ", "Cancel"),
+                                false,
+                                false,
+                                pal,
+                                move |_, cx| {
+                                    st_c2.update(cx, |s, cx| {
+                                        s.reminder_modal_open = false;
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(if can_submit {
+                                action_btn(
+                                    "crm-submit",
+                                    t(lang, "Tạo nhắc hẹn", "Create reminder"),
+                                    true,
+                                    false,
+                                    pal,
+                                    move |window, cx| {
+                                        view_sub.update(cx, |this, cx| {
+                                            this.submit_create_reminder(window, cx);
+                                        });
+                                    },
+                                )
+                            } else {
+                                div()
+                                    .px(px(13.0))
+                                    .py(px(7.0))
+                                    .rounded(px(9.0))
+                                    .bg(pal.surface2)
+                                    .text_size(px(13.0))
+                                    .text_color(pal.faint)
+                                    .opacity(0.6)
+                                    .child(t(lang, "Tạo nhắc hẹn", "Create reminder"))
+                                    .into_any_element()
+                            }),
+                    ),
+            );
+
+        modal_backdrop(
+            "create-reminder-backdrop",
+            pal,
+            move |_, cx| {
+                st_c3.update(cx, |s, cx| {
+                    s.reminder_modal_open = false;
+                    cx.notify();
+                });
+            },
+            card,
+        )
+    }
+
+    fn render_create_todo_modal(
+        &mut self,
+        lang: Lang,
+        pal: Palette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        if !self.todo_create_was_open {
+            self.todo_create_was_open = true;
+            let inp = self.todo_create_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                inp.update(cx, |st, cx| st.set_value("", window, cx));
+            });
+        }
+
+        let content_val = self.todo_create_input.read(cx).value().trim().to_string();
+        let can_submit = !content_val.is_empty();
+        let thread_name = self
+            .store
+            .read(cx)
+            .active_thread()
+            .map(|t| t.name.clone())
+            .unwrap_or_default();
+
+        let st_c1 = self.store.clone();
+        let st_c2 = self.store.clone();
+        let st_c3 = self.store.clone();
+        let view_sub = cx.entity().clone();
+
+        let card = div()
+            .w(px(460.0))
+            .rounded(px(14.0))
+            .bg(pal.glass)
+            .border_1()
+            .border_color(pal.border_strong)
+            .shadow_lg()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(modal_header(
+                t(lang, "Giao việc mới (To-Do)", "Create new task (To-Do)"),
+                pal,
+                move |_, cx| {
+                    st_c1.update(cx, |s, cx| {
+                        s.todo_modal_open = false;
+                        cx.notify();
+                    });
+                },
+            ))
+            .child(
+                div()
+                    .p(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .when(!thread_name.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(6.0))
+                                .text_size(px(12.0))
+                                .text_color(pal.muted)
+                                .child(icon(IconKind::CheckSquare, 13.0, pal.accent_fg))
+                                .child(format!(
+                                    "{}: {thread_name}",
+                                    t(lang, "Gắn với hội thoại", "Linked conversation")
+                                )),
+                        )
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.text2)
+                                    .child(t(lang, "Nội dung công việc", "Task description")),
+                            )
+                            .child(Input::new(&self.todo_create_input).cleanable(true)),
+                    )
+                    .child(
+                        div()
+                            .pt(px(10.0))
+                            .border_t_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .justify_end()
+                            .gap(px(8.0))
+                            .child(action_btn(
+                                "ctd-cancel",
+                                t(lang, "Huỷ", "Cancel"),
+                                false,
+                                false,
+                                pal,
+                                move |_, cx| {
+                                    st_c2.update(cx, |s, cx| {
+                                        s.todo_modal_open = false;
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .child(if can_submit {
+                                action_btn(
+                                    "ctd-submit",
+                                    t(lang, "Tạo việc", "Create task"),
+                                    true,
+                                    false,
+                                    pal,
+                                    move |window, cx| {
+                                        view_sub.update(cx, |this, cx| {
+                                            this.submit_create_todo(window, cx);
+                                        });
+                                    },
+                                )
+                            } else {
+                                div()
+                                    .px(px(13.0))
+                                    .py(px(7.0))
+                                    .rounded(px(9.0))
+                                    .bg(pal.surface2)
+                                    .text_size(px(13.0))
+                                    .text_color(pal.faint)
+                                    .opacity(0.6)
+                                    .child(t(lang, "Tạo việc", "Create task"))
+                                    .into_any_element()
+                            }),
+                    ),
+            );
+
+        modal_backdrop(
+            "create-todo-backdrop",
+            pal,
+            move |_, cx| {
+                st_c3.update(cx, |s, cx| {
+                    s.todo_modal_open = false;
                     cx.notify();
                 });
             },
@@ -3884,6 +4567,8 @@ impl Render for GlobalModalsView {
             forward_indices,
             forward_media,
             poll_modal_open,
+            reminder_modal_open,
+            todo_modal_open,
             poll_detail_modal,
             hide_conv_for,
             confirm_thread_act,
@@ -3909,6 +4594,8 @@ impl Render for GlobalModalsView {
                 fwd,
                 s.forward_media.clone(),
                 s.poll_modal_open,
+                s.reminder_modal_open,
+                s.todo_modal_open,
                 s.poll_detail_modal.clone(),
                 s.hide_conv_for.clone(),
                 s.confirm_thread_act.clone(),
@@ -3941,6 +4628,12 @@ impl Render for GlobalModalsView {
                 layers.push(el);
             }
         }
+        if reminder_modal_open {
+            layers.push(self.render_create_reminder_modal(lang, pal, window, cx));
+        }
+        if todo_modal_open {
+            layers.push(self.render_create_todo_modal(lang, pal, window, cx));
+        }
         if let Some(pd) = poll_detail_modal {
             layers.push(self.render_poll_detail_modal(pd, lang, pal, cx));
         }
@@ -3951,7 +4644,7 @@ impl Render for GlobalModalsView {
             layers.push(self.render_confirm_thread_modal(tid, act, name, lang, pal));
         }
         if let Some(uid) = add_to_group_for {
-            layers.push(self.render_add_to_group_modal(uid, lang, pal, cx));
+            layers.push(self.render_add_to_group_modal(uid, lang, pal, window, cx));
         }
         if let Some(rem) = reminder_detail {
             layers.push(self.render_reminder_detail_modal(rem, lang, pal, window, cx));

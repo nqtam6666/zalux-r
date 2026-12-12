@@ -215,6 +215,8 @@ pub struct AppStore {
     pub create_group_open: bool,
     pub invite_group_open: bool,
     pub poll_modal_open: bool,
+    pub reminder_modal_open: bool,
+    pub todo_modal_open: bool,
     pub poll_prefill: Option<api::PollInfo>,
     pub poll_copy_detail: String,
     pub reminder_detail: Option<ReminderDetailState>,
@@ -444,6 +446,8 @@ impl AppStore {
             create_group_open: false,
             invite_group_open: false,
             poll_modal_open: false,
+            reminder_modal_open: false,
+            todo_modal_open: false,
             poll_prefill: None,
             poll_copy_detail: String::new(),
             reminder_detail: None,
@@ -737,6 +741,8 @@ impl AppStore {
         self.poll_detail_modal = None;
         self.poll_detail_edit = false;
         self.poll_modal_open = false;
+        self.reminder_modal_open = false;
+        self.todo_modal_open = false;
         self.poll_prefill = None;
         self.poll_copy_detail.clear();
         self.create_group_open = false;
@@ -1018,6 +1024,8 @@ impl AppStore {
         self.create_group_open = false;
         self.invite_group_open = false;
         self.poll_modal_open = false;
+        self.reminder_modal_open = false;
+        self.todo_modal_open = false;
         self.poll_detail_modal = None;
         self.reminder_detail = None;
         self.sticker_preview_pack = None;

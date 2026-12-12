@@ -337,8 +337,6 @@ pub struct InfoPanelView {
     store: Entity<AppStore>,
     alias_input: Entity<InputState>,
     group_name_input: Entity<InputState>,
-    reminder_input: Entity<InputState>,
-    todo_input: Entity<InputState>,
     archive_search_input: Entity<InputState>,
     archive_tab: Option<usize>,
     archive_photo_limit: usize,
@@ -366,14 +364,6 @@ impl InfoPanelView {
         let group_name_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t(lang, "Tên nhóm mới…", "New group name…"))
-        });
-        let reminder_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t(lang, "Nội dung nhắc hẹn…", "Reminder content…"))
-        });
-        let todo_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(t(lang, "Thêm việc cần làm…", "Add a to-do…"))
         });
         let archive_search_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -423,29 +413,6 @@ impl InfoPanelView {
             },
         ));
         subs.push(cx.subscribe_in(
-            &reminder_input,
-            window,
-            |this, state, ev: &InputEvent, window, cx| {
-                let val = state.read(cx).value().to_string();
-                this.store.update(cx, |s, _| s.reminder_title = val);
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    social_actions::reminder_now(this.store.clone(), cx);
-                    state.update(cx, |inp, cx| inp.set_value("", window, cx));
-                }
-            },
-        ));
-        subs.push(cx.subscribe_in(
-            &todo_input,
-            window,
-            |this, state, ev: &InputEvent, window, cx| {
-                let val = state.read(cx).value().to_string();
-                this.store.update(cx, |s, _| s.todo_draft = val);
-                if matches!(ev, InputEvent::PressEnter { .. }) {
-                    this.submit_todo(window, cx);
-                }
-            },
-        ));
-        subs.push(cx.subscribe_in(
             &archive_search_input,
             window,
             |_this, _, ev: &InputEvent, _, cx| {
@@ -463,8 +430,6 @@ impl InfoPanelView {
             store,
             alias_input,
             group_name_input,
-            reminder_input,
-            todo_input,
             archive_search_input,
             archive_tab: None,
             archive_photo_limit: 120,
@@ -494,30 +459,9 @@ impl InfoPanelView {
         self.group_name_input.update(cx, |st, cx| {
             st.set_placeholder(t(lang, "Tên nhóm mới…", "New group name…"), window, cx);
         });
-        self.reminder_input.update(cx, |st, cx| {
-            st.set_placeholder(
-                t(lang, "Nội dung nhắc hẹn…", "Reminder content…"),
-                window,
-                cx,
-            );
-        });
-        self.todo_input.update(cx, |st, cx| {
-            st.set_placeholder(t(lang, "Thêm việc cần làm…", "Add a to-do…"), window, cx);
-        });
         self.archive_search_input.update(cx, |st, cx| {
             st.set_placeholder(t(lang, "Tìm kiếm…", "Search…"), window, cx);
         });
-    }
-
-    fn submit_todo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let content = self.todo_input.read(cx).value().trim().to_string();
-        if content.is_empty() {
-            return;
-        }
-        let tid = self.store.read(cx).active.clone();
-        social_actions::todo_create_now(self.store.clone(), content, tid, cx);
-        self.todo_input
-            .update(cx, |inp, cx| inp.set_value("", window, cx));
     }
 
     fn fetch_auto_delete_if_needed(&mut self, tid: &str, cx: &mut Context<Self>) {
@@ -1359,7 +1303,6 @@ impl Render for InfoPanelView {
             group,
             pinned,
             reminders,
-            reminder_delay,
             todos,
             todo_loading,
             messages,
@@ -1399,7 +1342,6 @@ impl Render for InfoPanelView {
                 s.group_info.clone(),
                 s.pinned.clone(),
                 s.reminders.clone(),
-                s.reminder_delay_mins,
                 s.todos.clone(),
                 s.todo_loading,
                 s.messages.clone(),
@@ -2609,16 +2551,20 @@ impl Render for InfoPanelView {
             let st_cpoll = self.store.clone();
             let create_poll_btn = div()
                 .id("info-create-poll-btn")
-                .px(px(7.0))
-                .py(px(2.0))
+                .h(px(24.0))
+                .px(px(8.0))
                 .rounded(px(6.0))
                 .bg(pal.accent_soft)
                 .border_1()
                 .border_color(pal.accent)
-                .text_size(px(10.5))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pal.accent_fg)
                 .cursor_pointer()
+                .hover(move |s| s.bg(pal.accent).text_color(pal.accent_ink))
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .on_click(move |_, _, cx| {
                     cx.stop_propagation();
@@ -2762,8 +2708,36 @@ impl Render for InfoPanelView {
             body = body.child(poll_sec);
         }
 
-        // 7) NHẮC HẸN (Collapsible — mặc định thu gọn giống `main`)
+        // 7) NHẮC HẸN (Collapsible — đồng bộ nút `+ Tạo` mở popup riêng giống Bình chọn)
         {
+            let st_crem = self.store.clone();
+            let create_rem_btn = div()
+                .id("info-create-rem-btn")
+                .h(px(24.0))
+                .px(px(8.0))
+                .rounded(px(6.0))
+                .bg(pal.accent_soft)
+                .border_1()
+                .border_color(pal.accent)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(11.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.accent_fg)
+                .cursor_pointer()
+                .hover(move |s| s.bg(pal.accent).text_color(pal.accent_ink))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    st_crem.update(cx, |s, cx| {
+                        s.reminder_modal_open = true;
+                        cx.notify();
+                    });
+                })
+                .child(t(lang, "+ Tạo", "+ New"))
+                .into_any_element();
+
             let mut rem_sec = div()
                 .pb(px(10.0))
                 .border_b_1()
@@ -2778,68 +2752,12 @@ impl Render for InfoPanelView {
                         t(lang, "Danh sách nhắc hẹn", "Reminders"),
                         reminders.len()
                     ),
-                    None,
+                    Some(create_rem_btn),
                     false,
                     cx,
                 ));
 
             if !is_closed("reminders") {
-                let view_rem_add = cx.entity().clone();
-                let mut delay_chips = div().flex().flex_wrap().gap(px(5.0));
-                for (vi_l, en_l, mins) in [
-                    ("+15p", "+15m", 15i64),
-                    ("+1 giờ", "+1h", 60),
-                    ("+3 giờ", "+3h", 180),
-                    ("Ngày mai", "Tomorrow", 1440),
-                ] {
-                    let on = reminder_delay == mins;
-                    let st_d = self.store.clone();
-                    delay_chips = delay_chips.child(
-                        div()
-                            .id(SharedString::from(format!("info-rem-d-{mins}")))
-                            .px(px(8.0))
-                            .py(px(3.0))
-                            .rounded_full()
-                            .bg(if on { pal.accent_soft } else { pal.surface2 })
-                            .border_1()
-                            .border_color(if on { pal.accent } else { pal.border })
-                            .text_size(px(11.0))
-                            .text_color(if on { pal.accent_fg } else { pal.text2 })
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| {
-                                st_d.update(cx, |s, cx| {
-                                    s.reminder_delay_mins = mins;
-                                    cx.notify();
-                                });
-                            })
-                            .child(t(lang, vi_l, en_l)),
-                    );
-                }
-
-                rem_sec = rem_sec
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(div().flex_1().min_w(px(0.0)).child(Input::new(&self.reminder_input)))
-                            .child(action_btn(
-                                "info-rem-create",
-                                t(lang, "Tạo", "Create"),
-                                true,
-                                false,
-                                pal,
-                                move |window, cx| {
-                                    view_rem_add.update(cx, |this, cx| {
-                                        social_actions::reminder_now(this.store.clone(), cx);
-                                        this.reminder_input
-                                            .update(cx, |inp, cx| inp.set_value("", window, cx));
-                                    });
-                                },
-                            )),
-                    )
-                    .child(delay_chips);
-
                 if reminders.is_empty() {
                     rem_sec = rem_sec.child(
                         div()
@@ -2967,24 +2885,58 @@ impl Render for InfoPanelView {
             body = body.child(rem_sec);
         }
 
-        // 8) TO-DO (Giao việc — collapsible)
+        // 8) TO-DO (Giao việc — đồng bộ nút `+ Tạo` mở popup riêng giống Bình chọn & Nhắc hẹn)
         {
             let st_td_ref = self.store.clone();
-            let td_ref_btn = div()
-                .id("info-todo-refresh")
-                .size(px(22.0))
-                .rounded(px(6.0))
+            let st_ctodo = self.store.clone();
+            let td_header_actions = div()
                 .flex()
                 .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(pal.surface3))
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    social_actions::load_todos_now(st_td_ref.clone(), cx);
-                })
-                .child(icon(IconKind::Refresh, 12.0, pal.muted))
+                .gap(px(5.0))
+                .child(
+                    div()
+                        .id("info-todo-refresh")
+                        .size(px(24.0))
+                        .rounded(px(6.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            social_actions::load_todos_now(st_td_ref.clone(), cx);
+                        })
+                        .child(icon(IconKind::Refresh, 12.0, pal.muted)),
+                )
+                .child(
+                    div()
+                        .id("info-create-todo-btn")
+                        .h(px(24.0))
+                        .px(px(8.0))
+                        .rounded(px(6.0))
+                        .bg(pal.accent_soft)
+                        .border_1()
+                        .border_color(pal.accent)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(11.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.accent_fg)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.accent).text_color(pal.accent_ink))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(move |_, _, cx| {
+                            cx.stop_propagation();
+                            st_ctodo.update(cx, |s, cx| {
+                                s.todo_modal_open = true;
+                                cx.notify();
+                            });
+                        })
+                        .child(t(lang, "+ Tạo", "+ New")),
+                )
                 .into_any_element();
 
             let mut todo_sec = div()
@@ -3001,33 +2953,12 @@ impl Render for InfoPanelView {
                         t(lang, "Giao việc (To-Do)", "To-Do"),
                         todos.len()
                     ),
-                    Some(td_ref_btn),
+                    Some(td_header_actions),
                     true,
                     cx,
                 ));
 
             if !is_closed("todos") {
-                let view_td_add = cx.entity().clone();
-                todo_sec = todo_sec.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(div().flex_1().min_w(px(0.0)).child(Input::new(&self.todo_input)))
-                        .child(action_btn(
-                            "info-todo-add",
-                            t(lang, "Thêm", "Add"),
-                            true,
-                            false,
-                            pal,
-                            move |window, cx| {
-                                view_td_add.update(cx, |this, cx| {
-                                    this.submit_todo(window, cx);
-                                });
-                            },
-                        )),
-                );
-
                 if todo_loading && todos.is_empty() {
                     todo_sec = todo_sec.child(
                         div()

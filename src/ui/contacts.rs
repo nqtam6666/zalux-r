@@ -2455,6 +2455,11 @@ impl Render for CreateGroupModalView {
 
         let pal = palette(&theme);
         let total_friends = friends.len();
+        let selected_friends: Vec<api::FriendItem> = friends
+            .iter()
+            .filter(|f| self.selected.contains(&f.uid))
+            .cloned()
+            .collect();
         let q_raw = self.search_input.read(cx).value().trim().to_string();
         let q_fold = crate::ui::sidebar::fold_vi_search(&q_raw);
         let rows: Vec<api::FriendItem> = friends
@@ -2486,8 +2491,8 @@ impl Render for CreateGroupModalView {
             };
             div()
                 .id("create-group-friend-list")
-                .h(px(280.0))
-                .py(px(20.0))
+                .h(px(310.0))
+                .py(px(28.0))
                 .text_center()
                 .text_size(px(12.5))
                 .text_color(pal.muted)
@@ -2511,6 +2516,9 @@ impl Render for CreateGroupModalView {
                 let uid_key = f.uid.clone();
                 let view_click = view_entity.clone();
                 let av = render_avatar(&store_item, &f.avatar, &f.name, 34.0, f.online, pal, cx);
+                let sub = (!f.zalo_name.trim().is_empty()
+                    && f.zalo_name.trim() != f.name.trim())
+                .then(|| f.zalo_name.clone());
                 div()
                     .w_full()
                     .pb(px(4.0))
@@ -2526,6 +2534,8 @@ impl Render for CreateGroupModalView {
                             .py(px(7.0))
                             .rounded(px(10.0))
                             .bg(if is_on { pal.accent_soft } else { pal.surface2 })
+                            .border_1()
+                            .border_color(if is_on { pal.accent } else { pal.border })
                             .cursor_pointer()
                             .hover(move |s| {
                                 s.bg(if is_on { pal.accent_soft } else { pal.surface3 })
@@ -2545,11 +2555,25 @@ impl Render for CreateGroupModalView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.text)
-                                    .truncate()
-                                    .child(f.name.clone()),
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.text)
+                                            .truncate()
+                                            .child(f.name.clone()),
+                                    )
+                                    .when_some(sub, |el, zn| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(pal.muted)
+                                                .truncate()
+                                                .child(zn),
+                                        )
+                                    }),
                             ),
                     )
                     .into_any_element()
@@ -2557,17 +2581,142 @@ impl Render for CreateGroupModalView {
             .size_full();
             div()
                 .id("create-group-friend-list")
-                .h(px(280.0))
+                .h(px(310.0))
                 .w_full()
                 .overflow_hidden()
                 .child(vlist)
                 .into_any_element()
         };
 
+        let mut picked_col = div()
+            .id("cg-picked-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(5.0));
+        if selected_friends.is_empty() {
+            picked_col = picked_col.child(
+                div()
+                    .py(px(28.0))
+                    .px(px(10.0))
+                    .text_center()
+                    .text_size(px(12.0))
+                    .text_color(pal.muted)
+                    .child(t(
+                        lang,
+                        "Chọn tối thiểu 2 bạn bè ở cột bên trái",
+                        "Pick at least 2 friends on the left",
+                    )),
+            );
+        } else {
+            for f in &selected_friends {
+                let uid_rm = f.uid.clone();
+                let view_rm = cx.entity().clone();
+                let av_sm = render_avatar(&self.store, &f.avatar, &f.name, 24.0, false, pal, cx);
+                picked_col = picked_col.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "cg-sel-{}",
+                            f.uid
+                        ))))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(av_sm)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text)
+                                .truncate()
+                                .child(f.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "cg-sel-rm-{}",
+                                    f.uid
+                                ))))
+                                .size(px(20.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    let u = uid_rm.clone();
+                                    view_rm.update(cx, |this, cx| {
+                                        this.selected.remove(&u);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(icon(IconKind::Close, 11.0, pal.muted)),
+                        ),
+                );
+            }
+        }
+        let view_clr_all = cx.entity().clone();
+        let right_panel = div()
+            .w(px(220.0))
+            .flex_shrink_0()
+            .pl(px(12.0))
+            .border_l_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text2)
+                            .child(format!("{} ({count})", t(lang, "Đã chọn", "Selected"))),
+                    )
+                    .when(count > 0, |el| {
+                        el.child(
+                            div()
+                                .id("cg-clear-all")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .text_size(px(11.0))
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.accent_soft))
+                                .on_click(move |_, _, cx| {
+                                    view_clr_all.update(cx, |this, cx| {
+                                        this.selected.clear();
+                                        cx.notify();
+                                    });
+                                })
+                                .child(t(lang, "Xoá hết", "Clear")),
+                        )
+                    }),
+            )
+            .child(picked_col);
+
         let can_submit = count >= 2;
         let dialog = div()
-            .w(px(460.0))
-            .max_w(px(480.0))
+            .w(px(660.0))
+            .max_w(px(680.0))
             .rounded(px(14.0))
             .bg(pal.glass)
             .border_1()
@@ -2591,10 +2740,44 @@ impl Render for CreateGroupModalView {
                     .p(px(16.0))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
-                    .child(Input::new(&self.name_input).small())
-                    .child(Input::new(&self.search_input).small().cleanable(true))
-                    .child(list),
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .size(px(36.0))
+                                    .rounded_full()
+                                    .bg(pal.accent_soft)
+                                    .border_1()
+                                    .border_color(pal.accent)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(icon(IconKind::Users, 16.0, pal.accent_fg)),
+                            )
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.name_input).small())),
+                    )
+                    .child(
+                        div()
+                            .h(px(356.0))
+                            .flex()
+                            .gap(px(12.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .child(Input::new(&self.search_input).small().cleanable(true))
+                                    .child(list),
+                            )
+                            .child(right_panel),
+                    ),
             )
             .child(
                 div()
@@ -2796,6 +2979,11 @@ impl Render for InviteMembersModalView {
 
         let pal = palette(&theme);
         let total_friends = friends.len();
+        let selected_friends: Vec<api::FriendItem> = friends
+            .iter()
+            .filter(|f| self.selected.contains(&f.uid))
+            .cloned()
+            .collect();
         let q_raw = self.search_input.read(cx).value().trim().to_string();
         let q_fold = crate::ui::sidebar::fold_vi_search(&q_raw);
         let rows: Vec<api::FriendItem> = friends
@@ -2832,8 +3020,8 @@ impl Render for InviteMembersModalView {
             };
             div()
                 .id("invite-members-friend-list")
-                .h(px(300.0))
-                .py(px(20.0))
+                .h(px(310.0))
+                .py(px(28.0))
                 .text_center()
                 .text_size(px(12.5))
                 .text_color(pal.muted)
@@ -2857,6 +3045,9 @@ impl Render for InviteMembersModalView {
                 let uid_key = f.uid.clone();
                 let view_click = view_entity.clone();
                 let av = render_avatar(&store_item, &f.avatar, &f.name, 34.0, f.online, pal, cx);
+                let sub = (!f.zalo_name.trim().is_empty()
+                    && f.zalo_name.trim() != f.name.trim())
+                .then(|| f.zalo_name.clone());
                 div()
                     .w_full()
                     .pb(px(4.0))
@@ -2872,6 +3063,8 @@ impl Render for InviteMembersModalView {
                             .py(px(7.0))
                             .rounded(px(10.0))
                             .bg(if is_on { pal.accent_soft } else { pal.surface2 })
+                            .border_1()
+                            .border_color(if is_on { pal.accent } else { pal.border })
                             .cursor_pointer()
                             .hover(move |s| {
                                 s.bg(if is_on { pal.accent_soft } else { pal.surface3 })
@@ -2891,11 +3084,25 @@ impl Render for InviteMembersModalView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(13.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(pal.text)
-                                    .truncate()
-                                    .child(f.name.clone()),
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.text)
+                                            .truncate()
+                                            .child(f.name.clone()),
+                                    )
+                                    .when_some(sub, |el, zn| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(pal.muted)
+                                                .truncate()
+                                                .child(zn),
+                                        )
+                                    }),
                             ),
                     )
                     .into_any_element()
@@ -2903,17 +3110,142 @@ impl Render for InviteMembersModalView {
             .size_full();
             div()
                 .id("invite-members-friend-list")
-                .h(px(300.0))
+                .h(px(310.0))
                 .w_full()
                 .overflow_hidden()
                 .child(vlist)
                 .into_any_element()
         };
 
+        let mut picked_col = div()
+            .id("inv-picked-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(5.0));
+        if selected_friends.is_empty() {
+            picked_col = picked_col.child(
+                div()
+                    .py(px(28.0))
+                    .px(px(10.0))
+                    .text_center()
+                    .text_size(px(12.0))
+                    .text_color(pal.muted)
+                    .child(t(
+                        lang,
+                        "Chọn bạn bè cần mời ở cột bên trái",
+                        "Pick friends to invite on the left",
+                    )),
+            );
+        } else {
+            for f in &selected_friends {
+                let uid_rm = f.uid.clone();
+                let view_rm = cx.entity().clone();
+                let av_sm = render_avatar(&self.store, &f.avatar, &f.name, 24.0, false, pal, cx);
+                picked_col = picked_col.child(
+                    div()
+                        .id(ElementId::Name(SharedString::from(format!(
+                            "inv-sel-{}",
+                            f.uid
+                        ))))
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(8.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .gap(px(7.0))
+                        .child(av_sm)
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.text)
+                                .truncate()
+                                .child(f.name.clone()),
+                        )
+                        .child(
+                            div()
+                                .id(ElementId::Name(SharedString::from(format!(
+                                    "inv-sel-rm-{}",
+                                    f.uid
+                                ))))
+                                .size(px(20.0))
+                                .rounded_full()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    let u = uid_rm.clone();
+                                    view_rm.update(cx, |this, cx| {
+                                        this.selected.remove(&u);
+                                        cx.notify();
+                                    });
+                                })
+                                .child(icon(IconKind::Close, 11.0, pal.muted)),
+                        ),
+                );
+            }
+        }
+        let view_clr_inv = cx.entity().clone();
+        let right_panel = div()
+            .w(px(220.0))
+            .flex_shrink_0()
+            .pl(px(12.0))
+            .border_l_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.text2)
+                            .child(format!("{} ({count})", t(lang, "Đã chọn", "Selected"))),
+                    )
+                    .when(count > 0, |el| {
+                        el.child(
+                            div()
+                                .id("inv-clear-all")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(5.0))
+                                .text_size(px(11.0))
+                                .text_color(pal.accent_fg)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.accent_soft))
+                                .on_click(move |_, _, cx| {
+                                    view_clr_inv.update(cx, |this, cx| {
+                                        this.selected.clear();
+                                        cx.notify();
+                                    });
+                                })
+                                .child(t(lang, "Xoá hết", "Clear")),
+                        )
+                    }),
+            )
+            .child(picked_col);
+
         let can_submit = count > 0 && !active_gid.is_empty();
         let dialog = div()
-            .w(px(460.0))
-            .max_w(px(480.0))
+            .w(px(660.0))
+            .max_w(px(680.0))
             .rounded(px(14.0))
             .bg(pal.glass)
             .border_1()
@@ -2935,11 +3267,20 @@ impl Render for InviteMembersModalView {
             .child(
                 div()
                     .p(px(16.0))
+                    .h(px(380.0))
                     .flex()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .child(Input::new(&self.search_input).small().cleanable(true))
-                    .child(list),
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(Input::new(&self.search_input).small().cleanable(true))
+                            .child(list),
+                    )
+                    .child(right_panel),
             )
             .child(
                 div()
