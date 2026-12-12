@@ -16,7 +16,11 @@ impl AppCore {
     /// `group/`). Id nhóm thật có thể toàn chữ số nên heuristic
     /// `is_group_thread` không đủ; fallback heuristic cho id kiểu cũ.
     pub(crate) fn is_group(&self, thread_id: &str) -> bool {
-        is_group_thread(thread_id) || self.db.group_ids().contains(thread_id)
+        let clean = normalize_group_id(thread_id);
+        is_group_thread(thread_id)
+            || self.db.group_ids().contains(thread_id)
+            || self.db.group_ids().contains(&clean)
+            || self.db.conversation_type(&clean).as_deref() == Some("group")
     }
 
     pub async fn threads(&self) -> Result<Vec<Value>, String> {
@@ -1040,7 +1044,22 @@ impl AppCore {
                     None => {
                         let ids = deleted_ids_from_content(&content);
                         if !ids.is_empty() {
-                            core_bg.db.delete_messages_by_ids(&ids);
+                            let (_, touched_tids) =
+                                core_bg.db.delete_messages_by_ids_with_threads(&ids);
+                            let mut notify_tids = touched_tids;
+                            if !notify_tids.iter().any(|t| t == &tid_bg) {
+                                notify_tids.push(tid_bg.clone());
+                            }
+                            for dtid in notify_tids {
+                                core_bg.emit(
+                                    "chat-event",
+                                    json!({
+                                        "type": "delete",
+                                        "thread_id": dtid,
+                                        "ids": ids,
+                                    }),
+                                );
+                            }
                             touched = true;
                         }
                         continue;
@@ -1360,6 +1379,7 @@ impl AppCore {
         )
         .await
         .map_err(|e| e.to_string())?;
+        check_zalo_ec(&inner, "Gửi tin nhắn")?;
 
         // Lưu msgId server trả về (hỗ trợ cả string lẫn number, cả /data/msgId lẫn /msgId) + clientId.
         let sent_msg_id = inner
@@ -8864,8 +8884,25 @@ fn ingest_preload_messages_blocking(
             if msg_type == "chat.delete" {
                 let ids = deleted_ids_from_content(&content);
                 if !ids.is_empty() {
-                    core.db.delete_messages_by_ids(&ids);
+                    let (_, touched_tids) = core.db.delete_messages_by_ids_with_threads(&ids);
                     core.db.refresh_conversation_last(&thread);
+                    let mut notify_tids = touched_tids;
+                    if !thread.trim().is_empty()
+                        && thread != "0"
+                        && !notify_tids.iter().any(|t| t == &thread)
+                    {
+                        notify_tids.push(thread.clone());
+                    }
+                    for dtid in notify_tids {
+                        core.emit(
+                            "chat-event",
+                            json!({
+                                "type": "delete",
+                                "thread_id": dtid,
+                                "ids": ids,
+                            }),
+                        );
+                    }
                 }
                 continue;
             }
@@ -9573,8 +9610,10 @@ fn build_send_route(
             });
 
         if is_group {
+            let clean_grid = normalize_group_id(thread_id);
+            let grid_id = clean_grid.strip_prefix('g').unwrap_or(&clean_grid);
             let mut payload = json!({
-                "grid": thread_id,
+                "grid": grid_id,
                 "message": text,
                 "clientId": client_id,
                 "language": "vi",
@@ -9626,19 +9665,22 @@ fn build_send_route(
     }
 
     if is_group {
+        let clean_grid = normalize_group_id(thread_id);
+        let grid_id = clean_grid.strip_prefix('g').unwrap_or(&clean_grid);
         if let Some(m) = valid_mentions {
             return (
                 &["group"],
                 "https://tt-group-wpa.chat.zalo.me",
                 "/api/group/mention",
                 json!({
-                    "grid": thread_id,
+                    "grid": grid_id,
                     "message": text,
                     "clientId": client_id,
                     "mentionInfo": m.to_string(),
                     "language": "vi",
                     "visibility": 0,
                     "imei": imei,
+                    "ttl": 0,
                 }),
             );
         }
@@ -9647,11 +9689,12 @@ fn build_send_route(
             "https://tt-group-wpa.chat.zalo.me",
             "/api/group/sendmsg",
             json!({
-                "grid": thread_id,
+                "grid": grid_id,
                 "message": text,
                 "clientId": client_id,
                 "visibility": 0,
                 "imei": imei,
+                "ttl": 0,
             }),
         );
     }
@@ -11074,44 +11117,58 @@ fn is_space_punct(ch: char) -> bool {
     matches!(ch, '.' | ',' | '!' | '?' | ':' | ';' | ')' | ']')
 }
 
-/// Các id tin bị xoá trong `content` của một bản ghi `chat.delete` (hỗ trợ cả mảng lẫn object đơn).
+/// Các id tin bị xoá trong `content` của một bản ghi `chat.delete`
+/// (hỗ trợ cả mảng, object đơn, lẫn payload lồng trong `params`/`data`/`content`).
 pub(crate) fn deleted_ids_from_content(content: &str) -> Vec<String> {
+    fn collect(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Array(arr) => {
+                for item in arr {
+                    collect(item, out);
+                }
+            }
+            Value::Object(obj) => {
+                for key in [
+                    "globalDelMsgId",
+                    "clientDelMsgId",
+                    "globalMsgId",
+                    "msgId",
+                    "cliMsgId",
+                    "realMsgId",
+                ] {
+                    let Some(value) = obj.get(key) else {
+                        continue;
+                    };
+                    let id = match value {
+                        Value::String(s) => s.trim().to_string(),
+                        Value::Number(n) => n.to_string(),
+                        _ => String::new(),
+                    };
+                    if !id.is_empty() && id != "0" && !out.contains(&id) {
+                        out.push(id);
+                    }
+                }
+                for nested in ["params", "data", "content", "msgs"] {
+                    if let Some(val) = obj.get(nested) {
+                        match val {
+                            Value::String(s) => {
+                                if let Some(parsed) = parse_jsonish(s) {
+                                    collect(&parsed, out);
+                                }
+                            }
+                            other => collect(other, out),
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
     let Some(root) = parse_jsonish(content) else {
         return Vec::new();
     };
-    let items: Vec<&Value> = if let Some(arr) = root.as_array() {
-        arr.iter().collect()
-    } else if root.is_object() {
-        vec![&root]
-    } else {
-        return Vec::new();
-    };
     let mut out = Vec::new();
-    for item in items {
-        let Some(obj) = item.as_object() else {
-            continue;
-        };
-        for key in [
-            "globalDelMsgId",
-            "clientDelMsgId",
-            "globalMsgId",
-            "msgId",
-            "cliMsgId",
-            "realMsgId",
-        ] {
-            let Some(value) = obj.get(key) else {
-                continue;
-            };
-            let id = match value {
-                Value::String(s) => s.trim().to_string(),
-                Value::Number(n) => n.to_string(),
-                _ => String::new(),
-            };
-            if !id.is_empty() && id != "0" && !out.contains(&id) {
-                out.push(id);
-            }
-        }
-    }
+    collect(&root, &mut out);
     out
 }
 

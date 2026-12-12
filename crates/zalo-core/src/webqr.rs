@@ -19,11 +19,21 @@ pub(crate) fn jar() -> &'static Mutex<HashMap<String, String>> {
 pub(crate) fn absorb_cookies(headers: &reqwest::header::HeaderMap) {
     let mut j = jar().lock().unwrap_or_else(|e| e.into_inner());
     for v in headers.get_all("set-cookie").iter().filter_map(|v| v.to_str().ok()) {
-        let first = v.split(';').next().unwrap_or("");
+        let mut parts = v.split(';');
+        let first = parts.next().unwrap_or("");
+        let is_max_age_zero = parts.any(|attr| {
+            let a = attr.trim().to_ascii_lowercase();
+            a == "max-age=0" || a.starts_with("max-age=-")
+        });
         if let Some((k, val)) = first.split_once('=') {
             let k = k.trim();
             let val = val.trim();
-            if k.is_empty() || val.is_empty() || val.eq_ignore_ascii_case("EXPIRED") {
+            if k.is_empty()
+                || val.is_empty()
+                || is_max_age_zero
+                || val.eq_ignore_ascii_case("EXPIRED")
+                || val.eq_ignore_ascii_case("deleted")
+            {
                 j.remove(k);
             } else {
                 j.insert(k.to_string(), val.to_string());

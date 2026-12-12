@@ -470,6 +470,94 @@ fn set_status(core: &AppCore, status: &str) {
     };
 }
 
+const ACTIVE_SYNC_IDS_KEY: &str = "active_sync_ids";
+
+fn persist_active_sync_id(core: &AppCore, sid: &str) {
+    let sid = sid.trim();
+    if sid.is_empty() {
+        return;
+    }
+    let mut list: Vec<String> = core
+        .db
+        .setting(ACTIVE_SYNC_IDS_KEY)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if !list.iter().any(|x| x == sid) {
+        list.push(sid.to_string());
+        if list.len() > 32 {
+            let drop_n = list.len() - 32;
+            list.drain(0..drop_n);
+        }
+        if let Ok(js) = serde_json::to_string(&list) {
+            core.db.set_setting(ACTIVE_SYNC_IDS_KEY, &js);
+        }
+    }
+}
+
+fn clear_persisted_sync_ids(core: &AppCore) {
+    core.db.set_setting(ACTIVE_SYNC_IDS_KEY, "[]");
+}
+
+/// Giải phóng mọi `syncId` mồ côi còn sót trong SQLite (vd. do app bị kill/crash giữa chừng)
+/// ngay khi WS kết nối lại, giúp điện thoại thoát ngay trạng thái "Đang đồng bộ tin nhắn".
+pub(crate) fn release_orphaned_sync_ids(core: &AppCore) {
+    let running = core.sync.lock().map(|st| st.running).unwrap_or(false);
+    if running {
+        return;
+    }
+    let stale: Vec<String> = core
+        .db
+        .setting(ACTIVE_SYNC_IDS_KEY)
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    if stale.is_empty() {
+        return;
+    }
+    clear_persisted_sync_ids(core);
+    for (i, sid) in stale.into_iter().enumerate() {
+        let sid = sid.trim();
+        if sid.is_empty() {
+            continue;
+        }
+        let body = core_sync::release_body_with_reason(
+            sid,
+            core_sync::RELEASE_USER_CANCEL,
+            &format!("req_sync_orphan_{i}"),
+        );
+        let _ = core.ws_send(core_sync::CMD_SYNC_RELEASE, 0, &body.to_string());
+    }
+}
+
+/// Khi nhận WS `transfer_status` / `upload_batch` cho một `syncId` lạ (do app vừa khởi động lại sau
+/// khi bị kill giữa chừng), chủ động gửi `CMD_SYNC_RELEASE` (có dedup 15s) để điện thoại không bị kẹt.
+fn release_unknown_orphan_sid(core: &AppCore, sid: &str) {
+    let sid = sid.trim();
+    if sid.is_empty() {
+        return;
+    }
+    static RELEASED_ORPHANS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, Instant>>> =
+        std::sync::OnceLock::new();
+    let map = RELEASED_ORPHANS.get_or_init(|| std::sync::Mutex::new(HashMap::new()));
+    let now = Instant::now();
+    if let Ok(mut g) = map.lock() {
+        if g.get(sid)
+            .is_some_and(|prev| now.saturating_duration_since(*prev) < Duration::from_secs(15))
+        {
+            return;
+        }
+        if g.len() > 64 {
+            g.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(60));
+        }
+        g.insert(sid.to_string(), now);
+    }
+    let body = core_sync::release_body_with_reason(
+        sid,
+        core_sync::RELEASE_USER_CANCEL,
+        "req_sync_orphan_ws",
+    );
+    let _ = core.ws_send(core_sync::CMD_SYNC_RELEASE, 0, &body.to_string());
+}
+
 fn release_sids_list(core: &AppCore, sids: Vec<String>, final_reason: u8, req_prefix: &str) {
     let len = sids.len();
     for (i, sid) in sids.into_iter().enumerate() {
@@ -489,6 +577,7 @@ fn release_sids_list(core: &AppCore, sids: Vec<String>, final_reason: u8, req_pr
         let body = core_sync::release_body_with_reason(&sid, reason, &req_id);
         let _ = core.ws_send(core_sync::CMD_SYNC_RELEASE, 0, &body.to_string());
     }
+    clear_persisted_sync_ids(core);
 }
 
 fn fail(core: &AppCore, msg: &str) {
@@ -896,6 +985,7 @@ async fn start_with_mode(
         st.phase = "conversation".into();
         st.status = "Đang yêu cầu đồng bộ…".into();
         st.sync_id = sync_id.clone();
+        persist_active_sync_id(core, &sync_id);
         st.ik = Some(ik.clone());
         st.ek = Some(ek.clone());
         st.record = None;
@@ -1216,6 +1306,9 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                     }
                 };
                 if !matched {
+                    if !matches!(status, 6 | 7 | 9 | 10) {
+                        release_unknown_orphan_sid(core, sid);
+                    }
                     continue;
                 }
                 slog(core, format!("STATUS sid={sid} status={status}"));
@@ -1260,6 +1353,8 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                     let Ok(mut st) = mgr.lock() else { return };
                     let is_known = st.sync_id == sid || st.sessions.contains_key(sid);
                     if !is_known || !st.running {
+                        drop(st);
+                        release_unknown_orphan_sid(core, sid);
                         continue;
                     }
                     touch(&mut st);
@@ -2725,6 +2820,7 @@ async fn dispatch_pending_message_chunks(
                 st.total_chunks += 1;
             }
             st.sync_id = sync_id.clone();
+            persist_active_sync_id(core, &sync_id);
             st.sessions.insert(
                 sync_id.clone(),
                 MsgSession {

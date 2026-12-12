@@ -70,6 +70,8 @@ pub struct Db {
     partial_idx_ready: Arc<std::sync::atomic::AtomicBool>,
     /// Chống chạy chồng 2 luồng backfill FTS5 + partial index song song.
     fts_backfilling: Arc<std::sync::atomic::AtomicBool>,
+    /// Tạm dừng vòng lặp `db-fts5-backfill` ngay lập tức khi bắt đầu bulk sync mới.
+    fts_backfill_paused: Arc<std::sync::atomic::AtomicBool>,
 }
 
 fn load_trashed_or_hidden_from_conn(
@@ -1498,6 +1500,9 @@ impl Db {
     /// backfill nền nhẹ sau khi sync hoàn tất.
     pub fn pause_fts5_for_bulk_sync(&self) {
         use std::sync::atomic::Ordering;
+        // Luôn báo dừng luồng `db-fts5-backfill` đang chạy nền (kể cả khi `fts_ready` đã là `false`)
+        // để tránh tranh chấp khoá writer SQLite và ghim 100% CPU khi đồng bộ lại sau sự cố.
+        self.fts_backfill_paused.store(true, Ordering::Release);
         if !self.fts_ready.load(Ordering::Acquire) {
             return;
         }
@@ -1546,6 +1551,8 @@ impl Db {
     /// Chạy `ANALYZE` (lấy mẫu tối đa 1.000 dòng/index trong < 30ms) + `PRAGMA optimize`
     /// rồi khôi phục FTS5 nền sau khi đồng bộ kết thúc.
     pub fn resume_fts5_after_bulk_sync(&self) {
+        self.fts_backfill_paused
+            .store(false, std::sync::atomic::Ordering::Release);
         if let Ok(conn) = self.lock() {
             let _ = conn.execute_batch("PRAGMA analysis_limit = 1000; ANALYZE; PRAGMA optimize;");
             let _ = conn.execute(
@@ -2236,6 +2243,7 @@ impl Db {
             fts_ready: Arc::new(std::sync::atomic::AtomicBool::new(fts_ready)),
             partial_idx_ready: Arc::new(std::sync::atomic::AtomicBool::new(partial_idx_ready)),
             fts_backfilling: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fts_backfill_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -2281,6 +2289,7 @@ impl Db {
                 fts_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 partial_idx_ready: Arc::new(std::sync::atomic::AtomicBool::new(true)),
                 fts_backfilling: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                fts_backfill_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             });
         }
         let conn = open_connection_at(&path, db_key.as_deref())?;
@@ -2312,6 +2321,7 @@ impl Db {
             fts_ready: Arc::new(std::sync::atomic::AtomicBool::new(fts_ready)),
             partial_idx_ready: Arc::new(std::sync::atomic::AtomicBool::new(partial_idx_ready)),
             fts_backfilling: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fts_backfill_paused: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         })
     }
 
@@ -2635,6 +2645,9 @@ impl Db {
         {
             return;
         }
+        if self.fts_backfill_paused.load(Ordering::Acquire) {
+            return;
+        }
         if self.fts_backfilling.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -2651,7 +2664,10 @@ impl Db {
                     let mut all_ok = true;
                     for ddl in PARTIAL_INDEX_DDLS {
                         let cur_path = db.current_path.lock().ok().and_then(|g| g.clone());
-                        if cur_path != start_path || db.current_db_gen() != start_gen {
+                        if cur_path != start_path
+                            || db.current_db_gen() != start_gen
+                            || db.fts_backfill_paused.load(Ordering::Acquire)
+                        {
                             db.fts_backfilling.store(false, Ordering::Release);
                             return;
                         }
@@ -2681,21 +2697,26 @@ impl Db {
                     }
                 }
 
-                // Pha 2: nạp FTS5 v2 `(text, thread_id)` theo lô 4.000 dòng (resumable, nghỉ 40ms,
-                // checkpoint WAL định kỳ mỗi 10 lô để tệp `-wal` không phình hàng trăm MB trên Windows NTFS).
+                // Pha 2: nạp FTS5 v2 `(text, thread_id)` theo lô nhỏ 1.200 dòng (resumable, nghỉ thích ứng
+                // tối thiểu 80ms hoặc bằng thời gian chạy lô để không bao giờ ghim 100% đơn nhân / nghẽn chat,
+                // đồng thời checkpoint WAL định kỳ mỗi 8 lô để tệp `-wal` không phình lớn).
                 if db.fts_ready.load(Ordering::Acquire) {
                     db.fts_backfilling.store(false, Ordering::Release);
                     return;
                 }
                 let t0 = std::time::Instant::now();
-                const BATCH: i64 = 4_000;
+                const BATCH: i64 = 1_200;
                 let mut steps: u32 = 0;
                 loop {
                     let cur_path = db.current_path.lock().ok().and_then(|g| g.clone());
-                    if cur_path != start_path || db.current_db_gen() != start_gen {
+                    if cur_path != start_path
+                        || db.current_db_gen() != start_gen
+                        || db.fts_backfill_paused.load(Ordering::Acquire)
+                    {
                         db.fts_backfilling.store(false, Ordering::Release);
                         return;
                     }
+                    let t_step = std::time::Instant::now();
                     match db.run_fts5_backfill_step(BATCH) {
                         Ok(true) => {
                             if let Ok(conn) = db.lock() {
@@ -2709,12 +2730,15 @@ impl Db {
                         }
                         Ok(false) => {
                             steps = steps.saturating_add(1);
-                            if steps % 10 == 0 {
+                            if steps % 8 == 0 {
                                 if let Ok(conn) = db.conn.try_lock() {
                                     let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
                                 }
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(40));
+                            let pause = std::time::Duration::from_millis(80)
+                                .max(t_step.elapsed())
+                                .min(std::time::Duration::from_millis(400));
+                            std::thread::sleep(pause);
                         }
                         Err(_) => break,
                     }
@@ -3608,19 +3632,40 @@ fn merge_call_content(old: &str, new: &str) -> String {
         false
     }
 
+    /// Tra nhanh `conv_type` (`"group"`, `"user"`, `"oa"`, `"cloud"`) từ bảng `conversations` theo khoá chính.
+    pub fn conversation_type(&self, id: &str) -> Option<String> {
+        let tid = id.trim();
+        if tid.is_empty() || tid == "0" {
+            return None;
+        }
+        self.with_read(|conn| {
+            conn.prepare_cached("SELECT conv_type FROM conversations WHERE id = ?1 LIMIT 1")
+                .and_then(|mut st| st.query_row(rusqlite::params![tid], |r| r.get::<_, String>(0)))
+                .ok()
+        })
+        .ok()
+        .flatten()
+    }
+
     /// Xoá các tin theo `msg_id` hoặc `cli_msg_id` trong 1 transaction `Immediate`,
     /// lưu tombstone bền vào `deleted_tombstones` (gồm cả `ts:{tid}:{ts}`) cắt tỉa theo `deleted_at DESC`
     /// để `get-last-msgs` / `sync-v2` không hồi sinh tin đã xoá, và cập nhật lại preview `conversations`.
     pub fn delete_messages_by_ids(&self, ids: &[String]) -> usize {
+        self.delete_messages_by_ids_with_threads(ids).0
+    }
+
+    /// Giống `delete_messages_by_ids` nhưng trả thêm danh sách `thread_id` thực sự bị ảnh hưởng
+    /// để tầng realtime/UI cập nhật tức thì mà không cần đoán lại `thread_id`.
+    pub fn delete_messages_by_ids_with_threads(&self, ids: &[String]) -> (usize, Vec<String>) {
         if ids.is_empty() {
-            return 0;
+            return (0, Vec::new());
         }
         let Ok(mut conn) = self.lock() else {
-            return 0;
+            return (0, Vec::new());
         };
         let Ok(tx) = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         else {
-            return 0;
+            return (0, Vec::new());
         };
         let mut touched_threads = std::collections::HashSet::new();
         let mut tombstones: Vec<String> = Vec::new();
@@ -3691,7 +3736,12 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 }
             }
         }
-        removed
+        let mut touched_vec: Vec<String> = touched_threads
+            .into_iter()
+            .filter(|t| !t.trim().is_empty() && t != "0")
+            .collect();
+        touched_vec.sort();
+        (removed, touched_vec)
     }
 
     /// Đồng bộ lại `conversations.last_*` từ tin mới nhất còn lại trong bảng `messages`.
@@ -11791,5 +11841,18 @@ mod tests {
             plan.iter().any(|line| line.contains("idx_messages_me_active_thread")),
             "truy vấn threads_with_my_messages phải dùng partial covering index idx_messages_me_active_thread, nhận được: {plan:?}"
         );
+    }
+
+    #[test]
+    fn conversation_type_and_delete_with_threads_return_exact_affected_threads() {
+        let dir = TempDir::new("conv_type_and_del_threads");
+        let db = Db::open(&dir.0).expect("open");
+        db.update_conversation_last("777888999", "group", "hello", "webchat", 1000, "gm1", "gc1");
+        assert_eq!(db.conversation_type("777888999").as_deref(), Some("group"));
+
+        db.cache_message("777888999", "me", "Me", "hello", 1000, Some("gm1"), Some("gc1"), "webchat", "");
+        let (removed, touched) = db.delete_messages_by_ids_with_threads(&["gm1".to_string()]);
+        assert_eq!(removed, 1);
+        assert_eq!(touched, vec!["777888999".to_string()]);
     }
 }

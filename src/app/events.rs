@@ -1878,12 +1878,17 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             }
         }
         "delete" => {
+            api::invalidate_thread_msg_cache(&tid);
             let ids: Vec<String> = payload
                 .get("ids")
                 .and_then(|x| x.as_array())
                 .map(|arr| {
                     arr.iter()
-                        .filter_map(|x| x.as_str().map(ToString::to_string))
+                        .filter_map(|x| match x {
+                            Value::String(s) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                            Value::Number(n) => Some(n.to_string()),
+                            _ => None,
+                        })
                         .collect()
                 })
                 .unwrap_or_default();
@@ -1892,11 +1897,30 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
             }
             if active {
                 let gone: HashSet<String> = ids.into_iter().collect();
+                let tid_sync = tid.clone();
                 store.update(cx, |s, cx| {
                     let before = s.messages.len();
                     s.messages
                         .retain(|m| !(gone.contains(&m.id) || gone.contains(&m.cli_id)));
                     if s.messages.len() != before {
+                        s.bump_messages_rev();
+                        if !s.has_newer {
+                            let tail_start = s
+                                .messages
+                                .len()
+                                .saturating_sub(api::THREAD_MSG_CACHE_MAX_LEN);
+                            api::update_thread_msg_cache(&tid_sync, &s.messages[tail_start..]);
+                            if let Some(prev) = s
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|m| !m.hidden && m.kind != "chat.delete")
+                                .cloned()
+                            {
+                                let preview = api::preview_text(&prev);
+                                sync_thread_preview_in_store(s, &tid_sync, &preview, prev.ts);
+                            }
+                        }
                         cx.notify();
                     }
                 });

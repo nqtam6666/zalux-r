@@ -556,6 +556,7 @@ fn main() {
                             }
                         });
                     }
+                    api::force_stop_sync_now();
                     system::mark_quitting();
                     for win in cx.windows() {
                         let _ = win.update(cx, |_, window, _| window.remove_window());
@@ -614,6 +615,7 @@ fn main() {
                 let keep_in_tray = store_closed.read(cx).shell_settings.minimize_to_tray
                     && system::SystemManager::tray_available();
                 if cx.windows().is_empty() && (system::is_quitting() || !keep_in_tray) {
+                    api::force_stop_sync_now();
                     system::mark_quitting();
                     cx.quit();
                 } else if cx.windows().is_empty() {

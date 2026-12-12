@@ -736,6 +736,18 @@ pub fn get_cached_avatar(src: &str, width: u32) -> Option<Arc<RenderImage>> {
     get_cached_inner(src, width, 0, true)
 }
 
+fn decode_base64_lenient(raw: &str) -> Option<Vec<u8>> {
+    let trimmed = raw.trim();
+    if let Ok(b) = base64::engine::general_purpose::STANDARD.decode(trimmed) {
+        return Some(b);
+    }
+    let clean: String = trimmed.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    base64::engine::general_purpose::STANDARD
+        .decode(&clean)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&clean))
+        .ok()
+}
+
 fn get_cached_inner(
     src: &str,
     width: u32,
@@ -756,7 +768,7 @@ fn get_cached_inner(
     // Với `data:image/...` (như QR login) giải mã đồng bộ 1 lần rồi cache ngay.
     if let Some(rest) = src.strip_prefix("data:image/") {
         if let Some((_, b64)) = rest.split_once(";base64,") {
-            if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
+            if let Some(bytes) = decode_base64_lenient(b64) {
                 let decoded = if square_crop {
                     decode_avatar_bytes_to_render_image_sized(&bytes, width)
                 } else {
@@ -1361,9 +1373,7 @@ pub fn request_sticker(
 async fn fetch_raw_bytes(src: &str, width: u32) -> Option<Vec<u8>> {
     if let Some(rest) = src.strip_prefix("data:image/") {
         if let Some((_, b64)) = rest.split_once(";base64,") {
-            return base64::engine::general_purpose::STANDARD
-                .decode(b64.trim())
-                .ok();
+            return decode_base64_lenient(b64);
         }
     }
     if src.starts_with("http://")

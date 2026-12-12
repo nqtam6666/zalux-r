@@ -574,6 +574,8 @@ async fn open_queues(
             Err(e) => eprintln!("[live] mở queue {name} lỗi: {e}"),
         }
     }
+    // Giải phóng ngay các `syncId` mồ côi còn sót từ lần bị kill/crash trước đó.
+    crate::sync::release_orphaned_sync_ids(core);
 }
 
 /// Kiểm tra phản hồi queue WS có `more: 1/true` + `lastActionId` mới hay không; nếu có,
@@ -1210,40 +1212,50 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             if msg_type == "chat.delete" {
                 let ids = deleted_ids_from_content(&content_json);
                 if !ids.is_empty() {
-                    core.db.delete_messages_by_ids(&ids);
-                    // Nhóm: msgKey `group/<gid>` hoặc idTo thuộc registry -> idTo = gid.
+                    let (_, mut target_threads) = core.db.delete_messages_by_ids_with_threads(&ids);
+                    // Nhóm: msgKey `group/<gid>`, bucket Group, hoặc idTo thuộc registry -> idTo = gid.
                     // 1-1 / Cloud: khi chính mình xoá từ thiết bị khác (uidFrom=="0" hoặc uidFrom==me_uid)
-                    // thì thread đích là `idTo` (hoặc `destId`/`uidTo` trong payload mảng `chat.delete`).
+                    // thì thread đích là `idTo` (hoặc `destId`/`uidTo` trong payload `chat.delete`).
                     let del_key = s("msgKey");
                     let from_is_me = is_me(&from);
-                    let mut delete_thread =
-                        if del_key.starts_with("group/") || (!to.is_empty() && core.is_group(&to))
-                        {
-                            crate::chat::normalize_group_id(if del_key.is_empty() {
-                                &to
-                            } else {
-                                &del_key
-                            })
-                        } else if from_is_me {
-                            to.clone()
+                    let mut delete_thread = if bucket == MsgBucket::Group
+                        || del_key.starts_with("group/")
+                        || (!to.is_empty() && core.is_group(&to))
+                    {
+                        crate::chat::normalize_group_id(if del_key.is_empty() {
+                            &to
                         } else {
-                            from.clone()
-                        };
+                            &del_key
+                        })
+                    } else if from_is_me {
+                        to.clone()
+                    } else {
+                        from.clone()
+                    };
                     if delete_thread.is_empty()
                         || delete_thread == "0"
                         || (!effective_me_uid.is_empty() && delete_thread == effective_me_uid)
                     {
-                        if let Some(dest) = delete_target_thread_from_content(&content_json) {
+                        if let Some(dest) =
+                            delete_target_thread_from_content(&content_json, &effective_me_uid)
+                        {
                             delete_thread = dest;
                         }
                     }
-                    if !delete_thread.is_empty() && delete_thread != "0" {
-                        core.db.refresh_conversation_last(&delete_thread);
+                    if !delete_thread.is_empty()
+                        && delete_thread != "0"
+                        && (effective_me_uid.is_empty() || delete_thread != effective_me_uid)
+                        && !target_threads.iter().any(|t| t == &delete_thread)
+                    {
+                        target_threads.push(delete_thread);
+                    }
+                    for dtid in target_threads {
+                        core.db.refresh_conversation_last(&dtid);
                         core.emit(
                             "chat-event",
                             json!({
                                 "type": "delete",
-                                "thread_id": delete_thread,
+                                "thread_id": dtid,
                                 "ids": ids,
                             }),
                         );
@@ -1818,14 +1830,21 @@ fn id_str(v: Option<&Value>) -> String {
     }
 }
 
-/// Rút `destId` / `uidTo` từ mảng JSON của sự kiện `chat.delete` (vd. xoá tin trong Cloud từ điện thoại).
-fn delete_target_thread_from_content(content: &str) -> Option<String> {
+/// Rút `destId` / `uidTo` / `uidFrom` (bỏ qua chính mình `me_uid`) từ mảng hoặc object JSON
+/// của sự kiện `chat.delete` (vd. xoá tin từ điện thoại trên hội thoại 1-1, nhóm hoặc Cloud).
+fn delete_target_thread_from_content(content: &str, me_uid: &str) -> Option<String> {
     let root = parse_jsonish(content)?;
-    let arr = root.as_array()?;
-    for item in arr {
-        for key in ["destId", "uidTo"] {
+    let items: Vec<&Value> = if let Some(arr) = root.as_array() {
+        arr.iter().collect()
+    } else if root.is_object() {
+        vec![&root]
+    } else {
+        return None;
+    };
+    for item in items {
+        for key in ["groupId", "grid", "destId", "uidTo", "uidFrom", "ownerId"] {
             let s = id_str(item.get(key));
-            if !s.is_empty() && s != "0" {
+            if !s.is_empty() && s != "0" && (me_uid.is_empty() || s != me_uid) {
                 return Some(s);
             }
         }
@@ -3099,5 +3118,44 @@ mod tests {
             .find(|c| c.id == "oa_longchau_1")
             .expect("OA conversation row");
         assert_eq!(conv.conv_type, "oa");
+    }
+
+    #[test]
+    fn chat_delete_emits_exact_touched_thread_and_handles_object_payload() {
+        let (core, mut rx, _dir) = core_with_events();
+        core.db.cache_message(
+            "peer_42",
+            "them",
+            "Bạn A",
+            "Tin cần xoá",
+            10_000,
+            Some("del_m1"),
+            Some("del_c1"),
+            "webchat",
+            "",
+        );
+        // Payload object đơn với uidTo == me1 (lỗi cũ không parse object và không bỏ qua me1).
+        let del_ev = json!({
+            "cmd": 501,
+            "subCmd": 0,
+            "data": {
+                "msgs": [{
+                    "uidFrom": "0",
+                    "idTo": "me1",
+                    "msgType": "chat.delete",
+                    "content": r#"{"globalDelMsgId":"del_m1","uidTo":"me1"}"#,
+                    "ts": 11_000
+                }]
+            }
+        });
+        dispatch_chat(&core, "me1", &del_ev);
+        let (ev, payload) = rx.try_recv().expect("chat.delete phải emit delete cho đúng peer_42");
+        assert_eq!(ev, "chat-event");
+        assert_eq!(payload["type"], "delete");
+        assert_eq!(payload["thread_id"], "peer_42");
+        assert_eq!(
+            delete_target_thread_from_content(r#"{"uidTo":"me1","uidFrom":"peer_99"}"#, "me1"),
+            Some("peer_99".to_string())
+        );
     }
 }

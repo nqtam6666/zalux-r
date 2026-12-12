@@ -4529,6 +4529,11 @@ pub async fn sync_cancel() -> Result<Value, String> {
         .map(|_| json!({"ok": true}))
 }
 
+/// Dừng khẩn cấp phiên đồng bộ đang chạy (gửi `CMD_SYNC_RELEASE` trước khi thoát app).
+pub fn force_stop_sync_now() {
+    zalo_app::sync::force_stop(shared().core.as_ref());
+}
+
 pub async fn call_invite(peer_uid: &str, video: bool) -> Result<Value, String> {
     zalo_app::call::invite(&shared().core, peer_uid, video).await
 }
