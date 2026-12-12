@@ -1589,29 +1589,48 @@ pub fn render_message_row(
                 s.lightbox.is_none() && s.hovered_msg_idx == Some(*idx)
             };
 
+            // Kiểm tra thông báo/thẻ hệ thống nhóm TRƯỚC khi bọc bubble (kể cả tin ZInstant
+            // `chat.webcontent(.v2)` chỉ có nội dung thật sau khi `resolve_rich_for_msg` hydrate xong).
+            let resolved_rich = msg
+                .rich
+                .as_ref()
+                .map(|r| crate::ui::rich::resolve_rich_for_msg(store, &msg, r, cx));
+            if let Some(gk) = crate::ui::rows::detect_group_system_kind_with_rich(
+                &msg,
+                resolved_rich.as_ref().map(|(v, _)| v),
+                lang,
+            ) {
+                return match gk {
+                    crate::ui::rows::GroupSystemKind::GroupCreated => {
+                        crate::ui::chat::render_group_greeting_card(store, pal, lang, cx)
+                    }
+                    crate::ui::rows::GroupSystemKind::AvatarChanged { avatar_url, label } => {
+                        render_group_avatar_changed_card(
+                            store,
+                            &avatar_url,
+                            &label,
+                            chat_w,
+                            pal,
+                            cx,
+                        )
+                    }
+                    crate::ui::rows::GroupSystemKind::Notice(clean_text) => {
+                        let mut cleaned = msg.clone();
+                        cleaned.text = clean_text;
+                        render_system_note(store, &cleaned, chat_w, pal, lang)
+                    }
+                };
+            }
+            // Trong ~80ms đầu khi ZInstant nhóm đang tải `data_url`, không nháy bong bóng xanh lệch phải.
+            if is_group
+                && resolved_rich
+                    .as_ref()
+                    .is_some_and(|(v, pending)| *pending && v.is_empty())
+            {
+                return div().w_full().h(px(18.0)).into_any_element();
+            }
+
             if *is_sys {
-                if let Some(gk) = crate::ui::rows::detect_group_system_kind(&msg, lang) {
-                    return match gk {
-                        crate::ui::rows::GroupSystemKind::GroupCreated => {
-                            crate::ui::chat::render_group_greeting_card(store, pal, lang, cx)
-                        }
-                        crate::ui::rows::GroupSystemKind::AvatarChanged { avatar_url, label } => {
-                            render_group_avatar_changed_card(
-                                store,
-                                &avatar_url,
-                                &label,
-                                chat_w,
-                                pal,
-                                cx,
-                            )
-                        }
-                        crate::ui::rows::GroupSystemKind::Notice(clean_text) => {
-                            let mut cleaned = msg.clone();
-                            cleaned.text = clean_text;
-                            render_system_note(store, &cleaned, chat_w, pal, lang)
-                        }
-                    };
-                }
                 return render_system_note(store, &msg, chat_w, pal, lang);
             }
 

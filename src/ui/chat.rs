@@ -437,6 +437,24 @@ impl ChatPaneView {
                 .unwrap_or_default();
             (lid, s.messages_rev)
         };
+        let has_created_card_now = {
+            let s = self.store.read(cx);
+            is_group
+                && s.messages.iter().any(|m| {
+                    let hydrated = m
+                        .rich
+                        .as_ref()
+                        .and_then(|r| crate::ui::rich::peek_hydrated_rich_for_msg(m, r));
+                    matches!(
+                        crate::ui::rows::detect_group_system_kind_with_rich(
+                            m,
+                            hydrated.as_ref(),
+                            lang,
+                        ),
+                        Some(crate::ui::rows::GroupSystemKind::GroupCreated)
+                    )
+                })
+        };
         let cache_key = (
             tid.clone(),
             msg_count,
@@ -445,27 +463,20 @@ impl ChatPaneView {
             last_msg_id,
             is_group,
             has_older,
-            loading_chat,
+            loading_chat || has_created_card_now,
             upload_pair,
         );
         let entries_rebuilt = self.cached_entries_key != cache_key;
         if entries_rebuilt {
-            let (rows, has_created_card) = {
+            let rows = {
                 let s = self.store.read(cx);
-                let has_created = is_group
-                    && s.messages.iter().any(|m| {
-                        matches!(
-                            crate::ui::rows::detect_group_system_kind(m, lang),
-                            Some(crate::ui::rows::GroupSystemKind::GroupCreated)
-                        )
-                    });
-                (build_rows(&s.messages, is_group), has_created)
+                build_rows(&s.messages, is_group)
             };
             let mut entries: Vec<ChatListEntry> = Vec::with_capacity(rows.len() + 5);
             entries.push(ChatListEntry::TopPad);
             if has_older {
                 entries.push(ChatListEntry::LoadOlder);
-            } else if is_group && !loading_chat && !has_created_card && msg_count <= 20 {
+            } else if is_group && !loading_chat && !has_created_card_now && msg_count <= 20 {
                 entries.push(ChatListEntry::GroupGreeting);
             }
             if rows.is_empty() {

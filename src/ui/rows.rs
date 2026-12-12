@@ -121,10 +121,21 @@ fn pick_single_lang_notice(lines: &[String], lang: crate::i18n::Lang) -> String 
 /// Nhận diện mọi tin thông báo/thẻ hệ thống nhóm (thêm/xóa thành viên, đổi tên, đổi ảnh đại diện,
 /// thẻ tạo nhóm mới) kể cả khi Zalo trả dưới dạng `chat.webcontent` / `chat.webcontent.v2` ZInstant.
 pub fn detect_group_system_kind(m: &Message, lang: crate::i18n::Lang) -> Option<GroupSystemKind> {
+    detect_group_system_kind_with_rich(m, m.rich.as_ref(), lang)
+}
+
+/// Bản mở rộng nhận `RichMessage` đã hydrate từ cache ZInstant (`resolve_rich_for_msg`),
+/// giúp căn giữa chuẩn mọi thông báo nhóm mà dữ liệu thật chỉ nằm sau khi tải `data_url`.
+pub fn detect_group_system_kind_with_rich(
+    m: &Message,
+    rich_override: Option<&zalo_app::rich::RichMessage>,
+    lang: crate::i18n::Lang,
+) -> Option<GroupSystemKind> {
     if m.attachment.is_some() || m.sticker.is_some() {
         return None;
     }
 
+    let rich = rich_override.or(m.rich.as_ref());
     let mut lines: Vec<String> = Vec::new();
     let txt_trim = m.text.trim();
     if !txt_trim.is_empty() && txt_trim != "Thẻ Zalo" && txt_trim != "[Tin nhắn]" {
@@ -135,7 +146,7 @@ pub fn detect_group_system_kind(m: &Message, lang: crate::i18n::Lang) -> Option<
             }
         }
     }
-    if let Some(r) = m.rich.as_ref() {
+    if let Some(r) = rich {
         for l in collect_rich_plain_lines(r) {
             if !lines.iter().any(|x| x == &l) {
                 lines.push(l);
@@ -181,11 +192,23 @@ pub fn detect_group_system_kind(m: &Message, lang: crate::i18n::Lang) -> Option<
         || low.contains("changed group avatar")
         || raw_low.contains("\"act\":\"update_avatar\"");
     if is_avatar_changed {
-        let mut avatar_url = m
-            .rich
-            .as_ref()
-            .map(|r| r.banner.trim().to_string())
-            .filter(|u| !u.is_empty())
+        let mut avatar_url = rich
+            .map(|r| {
+                let b = r.banner.trim();
+                if !b.is_empty() {
+                    b.to_string()
+                } else {
+                    r.blocks
+                        .iter()
+                        .find_map(|blk| match blk {
+                            zalo_app::rich::RichBlock::Image { url, .. } if !url.trim().is_empty() => {
+                                Some(url.trim().to_string())
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_default()
+                }
+            })
             .unwrap_or_default();
         if avatar_url.is_empty() {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&m.raw) {
@@ -250,7 +273,6 @@ pub fn detect_group_system_kind(m: &Message, lang: crate::i18n::Lang) -> Option<
         || low.contains("nhóm đã bị giải tán");
 
     if is_group_event_text {
-        // Loại bỏ tin bình chọn hoặc nhắc hẹn để các card chuyên biệt phía dưới xử lý.
         if m.kind == "group.poll"
             || low.contains("bình chọn:")
             || m.raw.contains("pollDetail")
@@ -258,13 +280,18 @@ pub fn detect_group_system_kind(m: &Message, lang: crate::i18n::Lang) -> Option<
         {
             return None;
         }
-        // Không nuốt tin nhắn thường của user (chỉ nhận tin `group.event`/`action.*`/`msginfo.actionlist`
-        // hoặc tin `chat.webcontent(.v2)`/`chat.list.action`/`chat.ecard` do hệ thống Zalo sinh ra).
         let is_system_origin = m.kind != "webchat"
             || raw_low.contains("msginfo.actionlist")
             || raw_low.contains("\"action\":");
         if is_system_origin {
-            let clean = pick_single_lang_notice(&lines, lang);
+            let filtered: Vec<String> = lines
+                .into_iter()
+                .filter(|l| {
+                    let ll = l.trim().to_lowercase();
+                    !matches!(ll.as_str(), "thu hồi" | "recall" | "xem" | "view")
+                })
+                .collect();
+            let clean = pick_single_lang_notice(&filtered, lang);
             if !clean.is_empty() {
                 return Some(GroupSystemKind::Notice(clean));
             }

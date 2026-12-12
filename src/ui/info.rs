@@ -9,11 +9,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, AsyncApp, Context, Entity, FontWeight, Hsla, MouseButton, MouseDownEvent,
-    SharedString, Subscription, Window, div, linear_color_stop, linear_gradient, px,
+    Animation, AnimationExt, AnyElement, App, AsyncApp, Context, Entity, FontWeight, Hsla,
+    KeyDownEvent, MouseButton, MouseDownEvent, SharedString, Subscription, Window, div,
+    ease_out_quint, linear_color_stop, linear_gradient, px,
 };
 use gpui_component::Sizable;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -3865,89 +3867,6 @@ pub fn render_person_card(
         })
         .child(icon(IconKind::Close, 15.0, hex(0xffffff)));
 
-    // Nút sửa tinh tế nằm sát bên trái nút đóng trên đầu popup (cho cả tài khoản 1:1 lẫn chính mình).
-    let top_edit_btn: Option<AnyElement> = if can_edit_alias {
-        let es_tog = edit_state.clone();
-        let cur_disp = display.clone();
-        let st_notify = store.clone();
-        Some(
-            div()
-                .id("pc-top-edit-btn")
-                .absolute()
-                .top(px(10.0))
-                .right(px(44.0))
-                .size(px(28.0))
-                .rounded_full()
-                .bg(if is_editing_alias {
-                    pal.accent
-                } else {
-                    hexa(0x000000, 0.44)
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| {
-                    s.bg(if is_editing_alias {
-                        pal.accent2
-                    } else {
-                        hexa(0x000000, 0.68)
-                    })
-                })
-                .tooltip(move |w, cx| {
-                    Tooltip::new(t(lang, "Đổi tên gợi nhớ", "Edit nickname")).build(w, cx)
-                })
-                .on_click(move |_, window, cx| {
-                    cx.stop_propagation();
-                    let entering = !es_tog.read(cx).editing;
-                    let inp = es_tog.read(cx).alias_input.clone();
-                    if entering {
-                        let v = cur_disp.clone();
-                        inp.update(cx, |s, cx| {
-                            s.set_value(v, window, cx);
-                            s.focus(window, cx);
-                        });
-                    }
-                    es_tog.update(cx, |st, _| st.editing = entering);
-                    st_notify.update(cx, |_, cx| cx.notify());
-                })
-                .child(icon(IconKind::Edit, 13.5, hex(0xffffff)))
-                .into_any_element(),
-        )
-    } else if is_self {
-        let st_ed_top = store.clone();
-        Some(
-            div()
-                .id("pc-top-self-edit-btn")
-                .absolute()
-                .top(px(10.0))
-                .right(px(44.0))
-                .size(px(28.0))
-                .rounded_full()
-                .bg(hexa(0x000000, 0.44))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(|s| s.bg(hexa(0x000000, 0.68)))
-                .tooltip(move |w, cx| {
-                    Tooltip::new(t(lang, "Chỉnh sửa hồ sơ", "Edit profile")).build(w, cx)
-                })
-                .on_click(move |_, _, cx| {
-                    cx.stop_propagation();
-                    st_ed_top.update(cx, |s, cx| {
-                        s.person_card = None;
-                        s.profile_modal_open = true;
-                        cx.notify();
-                    });
-                })
-                .child(icon(IconKind::Edit, 13.5, hex(0xffffff)))
-                .into_any_element(),
-        )
-    } else {
-        None
-    };
-
     // Avatar + Tên + Badges
     let av_click_u = if is_self && !me.full_avatar.is_empty() {
         me.full_avatar.clone()
@@ -4046,103 +3965,211 @@ pub fn render_person_card(
     let max_card_w = (f32::from(vp.width) - 32.0).max(280.0);
     let max_card_h = (f32::from(vp.height) - 48.0).max(280.0);
 
+    // Hàng tên / tên gợi nhớ: chiều cao cố định `34px` ở cả 2 trạng thái View & Inline Edit
+    // (0px layout shift, nút sửa đặt ngay trên trường tên, Enter lưu / Esc huỷ, fade 150ms ease-out).
     let name_stage: AnyElement = if is_editing_alias {
         let inp_ent = edit_state.read(cx).alias_input.clone();
         let inp_save = inp_ent.clone();
+        let inp_key = inp_ent.clone();
         let es_cancel = edit_state.clone();
         let es_save = edit_state.clone();
+        let es_key = edit_state.clone();
         let st_cancel = store.clone();
         let st_save = store.clone();
+        let st_key = store.clone();
         let uid_save = person.uid.clone();
-        let zn_hint = zalo_name.clone();
+        let uid_key = person.uid.clone();
         div()
             .w_full()
-            .px(px(10.0))
-            .py(px(10.0))
-            .rounded(px(10.0))
-            .bg(pal.surface2)
-            .border_1()
-            .border_color(pal.border_strong)
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(pal.muted)
-                    .child(t(lang, "Tên gợi nhớ", "Nickname")),
-            )
-            .child(Input::new(&inp_ent).small())
-            .when(!zn_hint.is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_size(px(11.0))
-                        .text_color(pal.muted)
-                        .child(format!("{}: {zn_hint}", t(lang, "Tên Zalo gốc", "Zalo name"))),
-                )
-            })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(6.0))
-                    .child(action_btn(
-                        "pc-alias-cancel",
-                        t(lang, "Huỷ", "Cancel"),
-                        false,
-                        false,
-                        pal,
-                        move |_, cx| {
-                            es_cancel.update(cx, |st, _| st.editing = false);
-                            st_cancel.update(cx, |_, cx| cx.notify());
-                        },
-                    ))
-                    .child(action_btn(
-                        "pc-alias-save",
-                        t(lang, "Lưu", "Save"),
-                        true,
-                        false,
-                        pal,
-                        move |_, cx| {
-                            let val = inp_save.read(cx).value().trim().to_string();
-                            es_save.update(cx, |st, _| st.editing = false);
-                            social_actions::set_alias_for_uid_now(
-                                st_save.clone(),
-                                uid_save.clone(),
-                                val,
-                                cx,
-                            );
-                        },
-                    )),
-            )
-            .into_any_element()
-    } else {
-        div()
+            .h(px(34.0))
             .flex()
             .items_center()
             .justify_center()
-            .gap(px(6.0))
             .child(
                 div()
+                    .id("pc-alias-inline-box")
+                    .w(px(308.0))
+                    .max_w_full()
+                    .h(px(34.0))
+                    .px(px(8.0))
+                    .rounded(px(9.0))
+                    .bg(pal.surface2)
+                    .border_1()
+                    .border_color(pal.accent)
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .capture_key_down(move |ev: &KeyDownEvent, _, cx| {
+                        match ev.keystroke.key.as_str() {
+                            "enter" if !inp_key.read(cx).is_composing() => {
+                                cx.stop_propagation();
+                                let val = inp_key.read(cx).value().trim().to_string();
+                                es_key.update(cx, |st, _| st.editing = false);
+                                social_actions::set_alias_for_uid_now(
+                                    st_key.clone(),
+                                    uid_key.clone(),
+                                    val,
+                                    cx,
+                                );
+                            }
+                            "escape" => {
+                                cx.stop_propagation();
+                                es_key.update(cx, |st, _| st.editing = false);
+                                st_key.update(cx, |_, cx| cx.notify());
+                            }
+                            _ => {}
+                        }
+                    })
+                    .child(
+                        div().flex_1().min_w_0().child(
+                            Input::new(&inp_ent)
+                                .appearance(false)
+                                .bordered(false)
+                                .focus_bordered(false)
+                                .bg(gpui::transparent_black())
+                                .px(px(2.0))
+                                .small(),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .id("pc-alias-save")
+                            .size(px(24.0))
+                            .rounded(px(6.0))
+                            .bg(pal.accent)
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.accent2))
+                            .tooltip(move |w, cx| {
+                                Tooltip::new(t(lang, "Lưu (Enter)", "Save (Enter)")).build(w, cx)
+                            })
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let val = inp_save.read(cx).value().trim().to_string();
+                                es_save.update(cx, |st, _| st.editing = false);
+                                social_actions::set_alias_for_uid_now(
+                                    st_save.clone(),
+                                    uid_save.clone(),
+                                    val,
+                                    cx,
+                                );
+                            })
+                            .child(icon(IconKind::Check, 12.5, pal.accent_ink)),
+                    )
+                    .child(
+                        div()
+                            .id("pc-alias-cancel")
+                            .size(px(24.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .tooltip(move |w, cx| {
+                                Tooltip::new(t(lang, "Huỷ (Esc)", "Cancel (Esc)")).build(w, cx)
+                            })
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                es_cancel.update(cx, |st, _| st.editing = false);
+                                st_cancel.update(cx, |_, cx| cx.notify());
+                            })
+                            .child(icon(IconKind::Close, 12.0, pal.muted)),
+                    )
+                    .with_animation(
+                        "pc-alias-edit-fade",
+                        Animation::new(Duration::from_millis(150)).with_easing(ease_out_quint()),
+                        |el, delta| el.opacity(0.55 + 0.45 * delta),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        let es_start = edit_state.clone();
+        let cur_disp = display.clone();
+        let st_start = store.clone();
+        let start_alias_edit = move |window: &mut Window, cx: &mut App| {
+            let inp = es_start.read(cx).alias_input.clone();
+            let v = cur_disp.clone();
+            inp.update(cx, |s, cx| {
+                s.set_value(v, window, cx);
+                s.focus(window, cx);
+            });
+            es_start.update(cx, |st, _| st.editing = true);
+            st_start.update(cx, |_, cx| cx.notify());
+        };
+        let start_alias_name = start_alias_edit.clone();
+        let start_alias_btn = start_alias_edit;
+        let show_edit_trigger = can_edit_alias || is_self;
+        div()
+            .w_full()
+            .h(px(34.0))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(4.0))
+            .when(show_edit_trigger, |el| el.child(div().w(px(24.0)).flex_shrink_0()))
+            .child(
+                div()
+                    .id("pc-name-trigger")
+                    .max_w(px(300.0))
+                    .px(px(6.0))
+                    .py(px(2.0))
+                    .rounded(px(7.0))
                     .text_size(px(17.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(pal.text)
+                    .truncate()
+                    .when(can_edit_alias, |el| {
+                        el.cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface2))
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                start_alias_name(window, cx);
+                            })
+                    })
                     .child(display.clone()),
             )
+            .when(can_edit_alias, |el| {
+                el.child(
+                    div()
+                        .id("pc-alias-edit-btn")
+                        .size(px(24.0))
+                        .rounded(px(7.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .flex_shrink_0()
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .tooltip(move |w, cx| {
+                            Tooltip::new(t(lang, "Đổi tên gợi nhớ", "Edit nickname")).build(w, cx)
+                        })
+                        .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
+                            start_alias_btn(window, cx);
+                        })
+                        .child(icon(IconKind::Edit, 13.0, pal.muted)),
+                )
+            })
             .when(is_self, |el| {
                 el.child(
                     div()
                         .id("pc-self-name-edit")
-                        .size(px(26.0))
-                        .rounded(px(8.0))
-                        .bg(pal.surface2)
+                        .size(px(24.0))
+                        .rounded(px(7.0))
                         .flex()
                         .items_center()
                         .justify_center()
+                        .flex_shrink_0()
                         .cursor_pointer()
                         .hover(move |s| s.bg(pal.surface3))
+                        .tooltip(move |w, cx| {
+                            Tooltip::new(t(lang, "Chỉnh sửa hồ sơ", "Edit profile")).build(w, cx)
+                        })
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             st_self_name_ed.update(cx, |s, cx| {
@@ -4943,7 +4970,6 @@ pub fn render_person_card(
                 .child(cover_box)
                 .child(scroll),
         )
-        .when_some(top_edit_btn, |el, btn| el.child(btn))
         .child(close_btn);
 
     modal_backdrop(
@@ -4964,8 +4990,14 @@ pub fn render_person_card(
 // GroupCard Modal (View 1: Overview, View 2: Settings, View 3: Members)
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GroupEditField {
+    Name,
+    Desc,
+}
+
 struct GroupCardEditState {
-    editing: bool,
+    editing: Option<GroupEditField>,
     gid: String,
     name_input: Entity<InputState>,
     desc_input: Entity<InputState>,
@@ -5059,7 +5091,7 @@ pub fn render_group_card(
                 .placeholder(t(lang, "Nhập mô tả nhóm…", "Enter group description…"))
         });
         GroupCardEditState {
-            editing: false,
+            editing: None,
             gid: String::new(),
             name_input,
             desc_input,
@@ -5068,11 +5100,15 @@ pub fn render_group_card(
     if gc_edit_state.read(cx).gid != gid || in_settings || in_members {
         let gid_now = gid.clone();
         gc_edit_state.update(cx, |st, _| {
-            st.editing = false;
+            st.editing = None;
             st.gid = gid_now;
         });
     }
-    let is_editing_group = can_edit_meta && !in_settings && !in_members && gc_edit_state.read(cx).editing;
+    let editing_field = if can_edit_meta && !in_settings && !in_members {
+        gc_edit_state.read(cx).editing
+    } else {
+        None
+    };
 
     let close_popup = |st: &Entity<AppStore>, cx: &mut App| {
         st.update(cx, |s, cx| {
@@ -5657,198 +5693,455 @@ pub fn render_group_card(
             .hover(|s| s.bg(hexa(0x000000, 0.68)))
             .on_click(move |_, _, cx| {
                 cx.stop_propagation();
-                gc_ed_close.update(cx, |e, _| e.editing = false);
+                gc_ed_close.update(cx, |e, _| e.editing = None);
                 close_popup(&st_cl_cov, cx);
             })
             .child(icon(IconKind::Close, 15.0, hex(0xffffff)));
 
-        let gc_top_edit_btn: Option<AnyElement> = if can_edit_meta && !gid.is_empty() {
-            let es_tog = gc_edit_state.clone();
+        let can_edit_inline = can_edit_meta && !gid.is_empty();
+
+        // 1. Hàng Tên nhóm: chiều cao cố định 34px ở cả View & Inline Edit (0px layout shift).
+        let gc_name_row: AnyElement = if editing_field == Some(GroupEditField::Name) {
+            let n_inp = gc_edit_state.read(cx).name_input.clone();
+            let n_save = n_inp.clone();
+            let n_key = n_inp.clone();
+            let es_cancel = gc_edit_state.clone();
+            let es_save = gc_edit_state.clone();
+            let es_key = gc_edit_state.clone();
+            let st_cancel = store.clone();
+            let st_save = store.clone();
+            let st_key = store.clone();
+            let gid_save = gid.clone();
+            let gid_key = gid.clone();
+            let cur_desc_save = gdesc.clone();
+            let cur_desc_key = gdesc.clone();
+            div()
+                .w_full()
+                .h(px(34.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    div()
+                        .id("gc-name-inline-box")
+                        .w(px(316.0))
+                        .max_w_full()
+                        .h(px(34.0))
+                        .px(px(8.0))
+                        .rounded(px(9.0))
+                        .bg(pal.surface2)
+                        .border_1()
+                        .border_color(pal.accent)
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .capture_key_down(move |ev: &KeyDownEvent, _, cx| {
+                            match ev.keystroke.key.as_str() {
+                                "enter" if !n_key.read(cx).is_composing() => {
+                                    cx.stop_propagation();
+                                    let new_name = n_key.read(cx).value().trim().to_string();
+                                    if !new_name.is_empty() {
+                                        es_key.update(cx, |st, _| st.editing = None);
+                                        social_actions::update_group_info_now(
+                                            st_key.clone(),
+                                            gid_key.clone(),
+                                            new_name,
+                                            if cur_desc_key.is_empty() {
+                                                None
+                                            } else {
+                                                Some(cur_desc_key.clone())
+                                            },
+                                            cx,
+                                        );
+                                    }
+                                }
+                                "escape" => {
+                                    cx.stop_propagation();
+                                    es_key.update(cx, |st, _| st.editing = None);
+                                    st_key.update(cx, |_, cx| cx.notify());
+                                }
+                                _ => {}
+                            }
+                        })
+                        .child(
+                            div().flex_1().min_w_0().child(
+                                Input::new(&n_inp)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .focus_bordered(false)
+                                    .bg(gpui::transparent_black())
+                                    .px(px(2.0))
+                                    .small(),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .id("gc-name-save")
+                                .size(px(24.0))
+                                .rounded(px(6.0))
+                                .bg(pal.accent)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.accent2))
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(t(lang, "Lưu (Enter)", "Save (Enter)"))
+                                        .build(w, cx)
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    let new_name = n_save.read(cx).value().trim().to_string();
+                                    if !new_name.is_empty() {
+                                        es_save.update(cx, |st, _| st.editing = None);
+                                    }
+                                    social_actions::update_group_info_now(
+                                        st_save.clone(),
+                                        gid_save.clone(),
+                                        new_name,
+                                        if cur_desc_save.is_empty() {
+                                            None
+                                        } else {
+                                            Some(cur_desc_save.clone())
+                                        },
+                                        cx,
+                                    );
+                                })
+                                .child(icon(IconKind::Check, 12.5, pal.accent_ink)),
+                        )
+                        .child(
+                            div()
+                                .id("gc-name-cancel")
+                                .size(px(24.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(t(lang, "Huỷ (Esc)", "Cancel (Esc)")).build(w, cx)
+                                })
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    es_cancel.update(cx, |st, _| st.editing = None);
+                                    st_cancel.update(cx, |_, cx| cx.notify());
+                                })
+                                .child(icon(IconKind::Close, 12.0, pal.muted)),
+                        )
+                        .with_animation(
+                            "gc-name-edit-fade",
+                            Animation::new(Duration::from_millis(150))
+                                .with_easing(ease_out_quint()),
+                            |el, delta| el.opacity(0.55 + 0.45 * delta),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            let es_start = gc_edit_state.clone();
             let cur_name = gname.clone();
-            let cur_desc = gdesc.clone();
-            let st_notify = store.clone();
+            let st_start = store.clone();
+            let start_name_edit = move |window: &mut Window, cx: &mut App| {
+                let n_inp = es_start.read(cx).name_input.clone();
+                let nv = cur_name.clone();
+                n_inp.update(cx, |s, cx| {
+                    s.set_value(nv, window, cx);
+                    s.focus(window, cx);
+                });
+                es_start.update(cx, |st, _| st.editing = Some(GroupEditField::Name));
+                st_start.update(cx, |_, cx| cx.notify());
+            };
+            let start_name_text = start_name_edit.clone();
+            let start_name_btn = start_name_edit;
+            div()
+                .w_full()
+                .h(px(34.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(4.0))
+                .when(can_edit_inline, |el| el.child(div().w(px(24.0)).flex_shrink_0()))
+                .child(
+                    div()
+                        .id("gc-name-trigger")
+                        .max_w(px(280.0))
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(7.0))
+                        .text_size(px(16.5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(pal.text)
+                        .truncate()
+                        .when(can_edit_inline, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface2))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    start_name_text(window, cx);
+                                })
+                        })
+                        .child(gname.clone()),
+                )
+                .when(can_edit_inline, |el| {
+                    el.child(
+                        div()
+                            .id("gc-name-edit-btn")
+                            .size(px(24.0))
+                            .rounded(px(7.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .tooltip(move |w, cx| {
+                                Tooltip::new(t(lang, "Đổi tên nhóm", "Edit group name"))
+                                    .build(w, cx)
+                            })
+                            .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                start_name_btn(window, cx);
+                            })
+                            .child(icon(IconKind::Edit, 13.0, pal.muted)),
+                    )
+                })
+                .into_any_element()
+        };
+
+        // 2. Hàng Mô tả nhóm: chiều cao cố định 30px ở cả View & Inline Edit (0px layout shift).
+        let gc_desc_row: Option<AnyElement> = if editing_field == Some(GroupEditField::Desc) {
+            let d_inp = gc_edit_state.read(cx).desc_input.clone();
+            let d_save = d_inp.clone();
+            let d_key = d_inp.clone();
+            let es_cancel = gc_edit_state.clone();
+            let es_save = gc_edit_state.clone();
+            let es_key = gc_edit_state.clone();
+            let st_cancel = store.clone();
+            let st_save = store.clone();
+            let st_key = store.clone();
+            let gid_save = gid.clone();
+            let gid_key = gid.clone();
+            let cur_name_save = gname.clone();
+            let cur_name_key = gname.clone();
             Some(
                 div()
-                    .id("gc-top-edit-btn")
-                    .absolute()
-                    .top(px(10.0))
-                    .right(px(44.0))
-                    .size(px(28.0))
-                    .rounded_full()
-                    .bg(if is_editing_group {
-                        pal.accent
-                    } else {
-                        hexa(0x000000, 0.42)
-                    })
+                    .w_full()
+                    .h(px(30.0))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .cursor_pointer()
-                    .hover(move |s| {
-                        s.bg(if is_editing_group {
-                            pal.accent2
-                        } else {
-                            hexa(0x000000, 0.68)
-                        })
+                    .child(
+                        div()
+                            .id("gc-desc-inline-box")
+                            .w(px(316.0))
+                            .max_w_full()
+                            .h(px(30.0))
+                            .px(px(8.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.accent)
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .capture_key_down(move |ev: &KeyDownEvent, _, cx| {
+                                match ev.keystroke.key.as_str() {
+                                    "enter" if !d_key.read(cx).is_composing() => {
+                                        cx.stop_propagation();
+                                        let new_desc = d_key.read(cx).value().trim().to_string();
+                                        es_key.update(cx, |st, _| st.editing = None);
+                                        social_actions::update_group_info_now(
+                                            st_key.clone(),
+                                            gid_key.clone(),
+                                            cur_name_key.clone(),
+                                            Some(new_desc),
+                                            cx,
+                                        );
+                                    }
+                                    "escape" => {
+                                        cx.stop_propagation();
+                                        es_key.update(cx, |st, _| st.editing = None);
+                                        st_key.update(cx, |_, cx| cx.notify());
+                                    }
+                                    _ => {}
+                                }
+                            })
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Input::new(&d_inp)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .bg(gpui::transparent_black())
+                                        .px(px(2.0))
+                                        .small(),
+                                ),
+                            )
+                            .child(
+                                div()
+                                    .id("gc-desc-save")
+                                    .size(px(22.0))
+                                    .rounded(px(6.0))
+                                    .bg(pal.accent)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.accent2))
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(t(lang, "Lưu (Enter)", "Save (Enter)"))
+                                            .build(w, cx)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let new_desc = d_save.read(cx).value().trim().to_string();
+                                        es_save.update(cx, |st, _| st.editing = None);
+                                        social_actions::update_group_info_now(
+                                            st_save.clone(),
+                                            gid_save.clone(),
+                                            cur_name_save.clone(),
+                                            Some(new_desc),
+                                            cx,
+                                        );
+                                    })
+                                    .child(icon(IconKind::Check, 11.5, pal.accent_ink)),
+                            )
+                            .child(
+                                div()
+                                    .id("gc-desc-cancel")
+                                    .size(px(22.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface3))
+                                    .tooltip(move |w, cx| {
+                                        Tooltip::new(t(lang, "Huỷ (Esc)", "Cancel (Esc)"))
+                                            .build(w, cx)
+                                    })
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        es_cancel.update(cx, |st, _| st.editing = None);
+                                        st_cancel.update(cx, |_, cx| cx.notify());
+                                    })
+                                    .child(icon(IconKind::Close, 11.0, pal.muted)),
+                            )
+                            .with_animation(
+                                "gc-desc-edit-fade",
+                                Animation::new(Duration::from_millis(150))
+                                    .with_easing(ease_out_quint()),
+                                |el, delta| el.opacity(0.55 + 0.45 * delta),
+                            ),
+                    )
+                    .into_any_element(),
+            )
+        } else if !gdesc.is_empty() || can_edit_inline {
+            let es_start = gc_edit_state.clone();
+            let cur_desc = gdesc.clone();
+            let st_start = store.clone();
+            let start_desc_edit = move |window: &mut Window, cx: &mut App| {
+                let d_inp = es_start.read(cx).desc_input.clone();
+                let dv = cur_desc.clone();
+                d_inp.update(cx, |s, cx| {
+                    s.set_value(dv, window, cx);
+                    s.focus(window, cx);
+                });
+                es_start.update(cx, |st, _| st.editing = Some(GroupEditField::Desc));
+                st_start.update(cx, |_, cx| cx.notify());
+            };
+            let start_desc_text = start_desc_edit.clone();
+            let start_desc_btn = start_desc_edit;
+            let is_placeholder = gdesc.is_empty();
+            let desc_label = if is_placeholder {
+                t(lang, "Thêm mô tả nhóm…", "Add group description…").to_string()
+            } else {
+                gdesc.clone()
+            };
+            Some(
+                div()
+                    .w_full()
+                    .h(px(30.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.0))
+                    .when(can_edit_inline, |el| el.child(div().w(px(22.0)).flex_shrink_0()))
+                    .child(
+                        div()
+                            .id("gc-desc-trigger")
+                            .max_w(px(286.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .text_size(px(12.5))
+                            .text_color(if is_placeholder { pal.faint } else { pal.text2 })
+                            .truncate()
+                            .when(can_edit_inline, |el| {
+                                el.cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface2))
+                                    .on_click(move |_, window, cx| {
+                                        cx.stop_propagation();
+                                        start_desc_text(window, cx);
+                                    })
+                            })
+                            .child(desc_label),
+                    )
+                    .when(can_edit_inline, |el| {
+                        el.child(
+                            div()
+                                .id("gc-desc-edit-btn")
+                                .size(px(22.0))
+                                .rounded(px(6.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(t(
+                                        lang,
+                                        "Chỉnh sửa mô tả nhóm",
+                                        "Edit group description",
+                                    ))
+                                    .build(w, cx)
+                                })
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    start_desc_btn(window, cx);
+                                })
+                                .child(icon(IconKind::Edit, 11.5, pal.muted)),
+                        )
                     })
-                    .tooltip(move |w, cx| {
-                        Tooltip::new(t(
-                            lang,
-                            "Chỉnh sửa tên & mô tả nhóm",
-                            "Edit group name & description",
-                        ))
-                        .build(w, cx)
-                    })
-                    .on_click(move |_, window, cx| {
-                        cx.stop_propagation();
-                        let entering = !es_tog.read(cx).editing;
-                        let n_inp = es_tog.read(cx).name_input.clone();
-                        let d_inp = es_tog.read(cx).desc_input.clone();
-                        if entering {
-                            let nv = cur_name.clone();
-                            let dv = cur_desc.clone();
-                            n_inp.update(cx, |s, cx| {
-                                s.set_value(nv, window, cx);
-                                s.focus(window, cx);
-                            });
-                            d_inp.update(cx, |s, cx| {
-                                s.set_value(dv, window, cx);
-                            });
-                        }
-                        es_tog.update(cx, |st, _| st.editing = entering);
-                        st_notify.update(cx, |_, cx| cx.notify());
-                    })
-                    .child(icon(IconKind::Edit, 13.5, hex(0xffffff)))
                     .into_any_element(),
             )
         } else {
             None
         };
 
-        let gc_identity_block: AnyElement = if is_editing_group {
-            let n_inp = gc_edit_state.read(cx).name_input.clone();
-            let d_inp = gc_edit_state.read(cx).desc_input.clone();
-            let n_save = n_inp.clone();
-            let d_save = d_inp.clone();
-            let es_cancel = gc_edit_state.clone();
-            let es_save = gc_edit_state.clone();
-            let st_cancel = store.clone();
-            let st_save = store.clone();
-            let gid_save = gid.clone();
-            div()
-                .w_full()
-                .px(px(12.0))
-                .py(px(10.0))
-                .rounded(px(10.0))
-                .bg(pal.surface2)
-                .border_1()
-                .border_color(pal.border_strong)
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
+        let gc_identity_block: AnyElement = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(2.0))
+            .child(gc_name_row)
+            .when_some(gc_desc_row, |el, row| el.child(row))
+            .when(total > 0, |el| {
+                el.child(
                     div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pal.muted)
-                                .child(t(lang, "Tên nhóm", "Group name")),
-                        )
-                        .child(Input::new(&n_inp).small()),
+                        .pt(px(2.0))
+                        .text_size(px(12.0))
+                        .text_color(pal.muted)
+                        .child(format!("{total} {}", t(lang, "thành viên", "members"))),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.0))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(pal.muted)
-                                .child(t(lang, "Mô tả nhóm", "Group description")),
-                        )
-                        .child(Input::new(&d_inp).small()),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(6.0))
-                        .child(action_btn(
-                            "gc-meta-cancel",
-                            t(lang, "Huỷ", "Cancel"),
-                            false,
-                            false,
-                            pal,
-                            move |_, cx| {
-                                es_cancel.update(cx, |st, _| st.editing = false);
-                                st_cancel.update(cx, |_, cx| cx.notify());
-                            },
-                        ))
-                        .child(action_btn(
-                            "gc-meta-save",
-                            t(lang, "Lưu", "Save"),
-                            true,
-                            false,
-                            pal,
-                            move |_, cx| {
-                                let new_name = n_save.read(cx).value().trim().to_string();
-                                let new_desc = d_save.read(cx).value().trim().to_string();
-                                if !new_name.is_empty() {
-                                    es_save.update(cx, |st, _| st.editing = false);
-                                }
-                                social_actions::update_group_info_now(
-                                    st_save.clone(),
-                                    gid_save.clone(),
-                                    new_name,
-                                    Some(new_desc),
-                                    cx,
-                                );
-                            },
-                        )),
-                )
-                .into_any_element()
-        } else {
-            div()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(4.0))
-                .child(
-                    div()
-                        .text_size(px(16.5))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(pal.text)
-                        .text_center()
-                        .child(gname.clone()),
-                )
-                .when(!gdesc.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .max_w(px(320.0))
-                            .px(px(6.0))
-                            .text_size(px(12.5))
-                            .text_color(pal.text2)
-                            .text_center()
-                            .child(gdesc.clone()),
-                    )
-                })
-                .when(total > 0, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(pal.muted)
-                            .child(format!("{total} {}", t(lang, "thành viên", "members"))),
-                    )
-                })
-                .into_any_element()
-        };
+            })
+            .into_any_element();
 
         let vp_g = window.viewport_size();
         let gc_scroll_max = (f32::from(vp_g.height) - 48.0).max(240.0);
@@ -6135,7 +6428,6 @@ pub fn render_group_card(
                     .child(gc_cover)
                     .child(body),
             )
-            .when_some(gc_top_edit_btn, |el, btn| el.child(btn))
             .child(gc_close_btn)
             .into_any_element()
     };
@@ -6162,7 +6454,7 @@ pub fn render_group_card(
         "group-card-backdrop",
         pal,
         move |_, cx| {
-            gc_ed_bg.update(cx, |e, _| e.editing = false);
+            gc_ed_bg.update(cx, |e, _| e.editing = None);
             close_popup(&st_bg, cx);
         },
         card,
