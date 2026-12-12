@@ -2334,7 +2334,7 @@ pub fn add_user_to_group_now(
 }
 
 pub fn alias_now(store: Entity<AppStore>, cx: &mut App) {
-    let (sess_gen, tid, alias) = {
+    let (tid, alias) = {
         let s = store.read(cx);
         if !s.logged_in {
             return;
@@ -2342,12 +2342,31 @@ pub fn alias_now(store: Entity<AppStore>, cx: &mut App) {
         let Some(tid) = s.active.clone() else {
             return;
         };
-        (s.session_gen, tid, s.alias.trim().to_string())
+        (tid, s.alias.trim().to_string())
     };
+    set_alias_for_uid_now(store, tid, alias, cx);
+}
+
+/// Lưu hoặc xoá tên gợi nhớ (alias) cho bất kỳ UID 1:1 nào (dùng cho cả Sidebar lẫn PersonCard popup).
+pub fn set_alias_for_uid_now(
+    store: Entity<AppStore>,
+    uid: String,
+    alias: String,
+    cx: &mut App,
+) {
+    let uid = uid.trim().to_string();
+    let alias = alias.trim().to_string();
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in || uid.is_empty() {
+        return;
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let tid_bg = tid.clone();
+        let uid_bg = uid.clone();
         let alias_bg = alias.clone();
-        let res = spawn_bg(async move { api::set_alias(&tid_bg, &alias_bg).await }).await;
+        let res = spawn_bg(async move { api::set_alias(&uid_bg, &alias_bg).await }).await;
         let still_valid = cx.update(|cx| {
             let s = store.read(cx);
             s.logged_in && s.session_gen == sess_gen
@@ -2357,7 +2376,7 @@ pub fn alias_now(store: Entity<AppStore>, cx: &mut App) {
         }
         match res {
             Ok(Ok(())) => {
-                api::invalidate_user_mini(&tid);
+                api::invalidate_user_mini(&uid);
                 crate::ui::info::clear_person_cache();
                 store.update(cx, |s, cx| {
                     if !s.logged_in || s.session_gen != sess_gen {
@@ -2365,23 +2384,54 @@ pub fn alias_now(store: Entity<AppStore>, cx: &mut App) {
                     }
                     if !alias.is_empty() {
                         for th in s.threads.iter_mut() {
-                            if th.id == tid && !th.group {
+                            if th.id == uid && !th.group {
                                 th.name = alias.clone();
                             }
                         }
                         for fr in s.friends.iter_mut() {
-                            if fr.uid == tid {
+                            if fr.uid == uid {
                                 fr.name = alias.clone();
                             }
                         }
                         if let Some(pc) = s.person_card.as_mut() {
-                            if pc.uid == tid {
+                            if pc.uid == uid {
                                 pc.name = alias.clone();
                             }
                         }
+                        if s.active.as_deref() == Some(uid.as_str()) {
+                            s.alias = alias.clone();
+                        }
+                    } else {
+                        // Xoá tên gợi nhớ -> khôi phục tên Zalo gốc nếu đã biết trong danh bạ.
+                        let fallback_zalo = s
+                            .friends
+                            .iter()
+                            .find(|f| f.uid == uid)
+                            .map(|f| f.zalo_name.trim().to_string())
+                            .filter(|z| !z.is_empty());
+                        if let Some(zn) = fallback_zalo {
+                            for th in s.threads.iter_mut() {
+                                if th.id == uid && !th.group {
+                                    th.name = zn.clone();
+                                }
+                            }
+                            for fr in s.friends.iter_mut() {
+                                if fr.uid == uid {
+                                    fr.name = zn.clone();
+                                }
+                            }
+                            if let Some(pc) = s.person_card.as_mut() {
+                                if pc.uid == uid {
+                                    pc.name = zn.clone();
+                                }
+                            }
+                        }
+                        if s.active.as_deref() == Some(uid.as_str()) {
+                            s.alias.clear();
+                        }
                     }
                     let lang = s.lang();
-                    s.show_toast(t(lang, "Đã lưu biệt danh", "Alias saved"), false, cx);
+                    s.show_toast(t(lang, "Đã lưu tên gợi nhớ", "Nickname saved"), false, cx);
                 });
                 let store_fr = store.clone();
                 cx.update(|cx| refresh_friends_silent(store_fr, cx));
@@ -2395,7 +2445,7 @@ pub fn alias_now(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn rename_group_now(store: Entity<AppStore>, cx: &mut App) {
-    let (sess_gen, tid, name) = {
+    let (tid, name) = {
         let s = store.read(cx);
         if !s.logged_in {
             return;
@@ -2403,8 +2453,29 @@ pub fn rename_group_now(store: Entity<AppStore>, cx: &mut App) {
         let Some(tid) = s.active.clone() else {
             return;
         };
-        (s.session_gen, tid, s.group_name_draft.trim().to_string())
+        (tid, s.group_name_draft.trim().to_string())
     };
+    update_group_info_now(store, tid, name, None, cx);
+}
+
+/// Cập nhật tên và/hoặc mô tả nhóm (dùng từ Popup nhóm hoặc Sidebar phải).
+pub fn update_group_info_now(
+    store: Entity<AppStore>,
+    gid: String,
+    name: String,
+    desc: Option<String>,
+    cx: &mut App,
+) {
+    let gid = gid.trim().to_string();
+    let name = name.trim().to_string();
+    let desc_clean = desc.map(|d| d.trim().to_string());
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in || gid.is_empty() {
+        return;
+    }
     if name.is_empty() {
         store.update(cx, |s, cx| {
             let lang = s.lang();
@@ -2421,9 +2492,13 @@ pub fn rename_group_now(store: Entity<AppStore>, cx: &mut App) {
         return;
     }
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let tid_bg = tid.clone();
+        let gid_bg = gid.clone();
         let name_bg = name.clone();
-        let res = spawn_bg(async move { api::rename_group(&tid_bg, &name_bg).await }).await;
+        let desc_bg = desc_clean.clone();
+        let res = spawn_bg(async move {
+            api::update_group_info(&gid_bg, &name_bg, desc_bg.as_deref()).await
+        })
+        .await;
         match res {
             Ok(Ok(_)) => {
                 let valid = store.update(cx, |s, cx| {
@@ -2431,17 +2506,55 @@ pub fn rename_group_now(store: Entity<AppStore>, cx: &mut App) {
                         return false;
                     }
                     let lang = s.lang();
-                    if s.group_info.id == tid {
+                    if let Some(th) = s.threads.iter_mut().find(|t| t.id == gid) {
+                        th.name = name.clone();
+                    }
+                    if s.group_info.id == gid {
                         s.group_info.name = name.clone();
+                        if let Some(ref d) = desc_clean {
+                            s.group_info.desc = d.clone();
+                        }
                     }
-                    if let Some(cached) = s.group_info_cache.get_mut(&tid) {
-                        cached.name = name;
+                    if let Some(cached) = s.group_info_cache.get_mut(&gid) {
+                        cached.name = name.clone();
+                        if let Some(ref d) = desc_clean {
+                            cached.desc = d.clone();
+                        }
                     }
-                    s.show_toast(t(lang, "Đã đổi tên nhóm", "Group renamed"), false, cx);
+                    s.show_toast(
+                        t(
+                            lang,
+                            "Đã cập nhật thông tin nhóm",
+                            "Group info updated",
+                        ),
+                        false,
+                        cx,
+                    );
                     true
                 });
                 if valid {
-                    refresh_threads_async(store, cx).await;
+                    refresh_threads_async(store.clone(), cx).await;
+                    // Refresh lại `group_info` để đồng bộ trạng thái xác thực từ server.
+                    let gid_rf = gid.clone();
+                    if let Ok(mut g) = spawn_bg(async move { api::group_info(&gid_rf).await }).await {
+                        store.update(cx, |s, cx| {
+                            if !s.logged_in || s.session_gen != sess_gen {
+                                return;
+                            }
+                            if g.desc.trim().is_empty() {
+                                if let Some(ref d) = desc_clean {
+                                    g.desc = d.clone();
+                                }
+                            }
+                            if !g.id.is_empty() {
+                                s.cache_group_info(gid.clone(), g.clone());
+                                if s.active.as_deref() == Some(gid.as_str()) {
+                                    s.set_group_info(g);
+                                }
+                                cx.notify();
+                            }
+                        });
+                    }
                 }
             }
             Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),

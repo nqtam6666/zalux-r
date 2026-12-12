@@ -1590,6 +1590,28 @@ pub fn render_message_row(
             };
 
             if *is_sys {
+                if let Some(gk) = crate::ui::rows::detect_group_system_kind(&msg, lang) {
+                    return match gk {
+                        crate::ui::rows::GroupSystemKind::GroupCreated => {
+                            crate::ui::chat::render_group_greeting_card(store, pal, lang, cx)
+                        }
+                        crate::ui::rows::GroupSystemKind::AvatarChanged { avatar_url, label } => {
+                            render_group_avatar_changed_card(
+                                store,
+                                &avatar_url,
+                                &label,
+                                chat_w,
+                                pal,
+                                cx,
+                            )
+                        }
+                        crate::ui::rows::GroupSystemKind::Notice(clean_text) => {
+                            let mut cleaned = msg.clone();
+                            cleaned.text = clean_text;
+                            render_system_note(store, &cleaned, chat_w, pal, lang)
+                        }
+                    };
+                }
                 return render_system_note(store, &msg, chat_w, pal, lang);
             }
 
@@ -5819,6 +5841,84 @@ fn jump_to_referenced_msg(store: Entity<AppStore>, needle: &str, cx: &mut App) {
             );
         });
     }
+}
+
+fn render_group_avatar_changed_card(
+    store: &Entity<AppStore>,
+    avatar_url: &str,
+    label: &str,
+    chat_w: f32,
+    pal: Palette,
+    cx: &mut App,
+) -> AnyElement {
+    let (fallback_avt, gname) = {
+        let s = store.read(cx);
+        let th = s.active_thread();
+        let av = th
+            .map(|t| t.avatar.clone())
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or_else(|| s.group_info.avatar.clone());
+        let nm = th
+            .map(|t| t.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| s.group_info.name.clone());
+        (av, nm)
+    };
+    let effective_avt = if !avatar_url.trim().is_empty() {
+        avatar_url
+    } else {
+        fallback_avt.as_str()
+    };
+    let card_w = (chat_w - 32.0).clamp(240.0, 360.0);
+    div()
+        .w_full()
+        .py(px(8.0))
+        .px(px(16.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .w(px(card_w))
+                .max_w_full()
+                .px(px(20.0))
+                .py(px(16.0))
+                .rounded(px(14.0))
+                .bg(if pal.is_dark {
+                    hexa(0x161d2b, 0.90)
+                } else {
+                    hexa(0xffffff, 0.96)
+                })
+                .border_1()
+                .border_color(if pal.is_dark {
+                    hexa(0xffffff, 0.08)
+                } else {
+                    hexa(0x0f172a, 0.08)
+                })
+                .shadow_sm()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(10.0))
+                .child(render_avatar(
+                    store,
+                    effective_avt,
+                    &gname,
+                    64.0,
+                    false,
+                    pal,
+                    cx,
+                ))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(pal.text)
+                        .text_center()
+                        .child(label.to_string()),
+                ),
+        )
+        .into_any_element()
 }
 
 fn render_system_note(

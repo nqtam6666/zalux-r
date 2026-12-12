@@ -1731,7 +1731,10 @@ async fn load_chat_async_inner(
                     // Đồng bộ avatar/member_avatars/total lên danh sách thread sidebar một cách ổn định
                     // (không ghi đè xáo trộn `member_avatars` đang hiển thị trừ khi đang trống hoặc thêm mới).
                     if let Some(th) = s.threads.iter_mut().find(|t| t.id == gtid) {
-                        if !g.avatar.is_empty() && th.avatar.is_empty() {
+                        if !g.name.trim().is_empty() && th.name != g.name {
+                            th.name = g.name.clone();
+                        }
+                        if !g.avatar.trim().is_empty() && th.avatar != g.avatar {
                             th.avatar = g.avatar.clone();
                         }
                         if !g.member_avatars.is_empty()

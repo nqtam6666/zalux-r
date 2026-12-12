@@ -5550,6 +5550,14 @@ pub async fn rename_group(tid: &str, name: &str) -> Result<Value, String> {
     core().rename_group(tid, name).await
 }
 
+pub async fn update_group_info(
+    tid: &str,
+    name: &str,
+    desc: Option<&str>,
+) -> Result<Value, String> {
+    core().update_group_info(tid, name, desc).await
+}
+
 pub async fn pinned(tid: &str) -> Vec<PinnedItem> {
     let tid = tid.to_string();
     tokio::spawn(async move {

@@ -450,15 +450,22 @@ impl ChatPaneView {
         );
         let entries_rebuilt = self.cached_entries_key != cache_key;
         if entries_rebuilt {
-            let rows = {
+            let (rows, has_created_card) = {
                 let s = self.store.read(cx);
-                build_rows(&s.messages, is_group)
+                let has_created = is_group
+                    && s.messages.iter().any(|m| {
+                        matches!(
+                            crate::ui::rows::detect_group_system_kind(m, lang),
+                            Some(crate::ui::rows::GroupSystemKind::GroupCreated)
+                        )
+                    });
+                (build_rows(&s.messages, is_group), has_created)
             };
             let mut entries: Vec<ChatListEntry> = Vec::with_capacity(rows.len() + 5);
             entries.push(ChatListEntry::TopPad);
             if has_older {
                 entries.push(ChatListEntry::LoadOlder);
-            } else if is_group && !loading_chat && msg_count <= 20 {
+            } else if is_group && !loading_chat && !has_created_card && msg_count <= 20 {
                 entries.push(ChatListEntry::GroupGreeting);
             }
             if rows.is_empty() {
@@ -2488,8 +2495,8 @@ fn render_empty_pane(
 }
 
 /// Thẻ chào mừng đầu nhóm mới tạo (chuẩn Zalo: avatar + tên nhóm, hàng avatar thành viên + nút `+` mời thêm,
-/// nút `👋 Vẫy tay chào` gửi sticker ngay & dải 5 sticker chào gợi ý).
-fn render_group_greeting_card(
+/// nút `👋 Vẫy tay chào` gửi sticker ngay, dải 5 sticker chào gợi ý & nút mở QR/thông tin nhóm).
+pub(crate) fn render_group_greeting_card(
     store: &Entity<AppStore>,
     pal: Palette,
     lang: Lang,
@@ -2720,6 +2727,39 @@ fn render_group_greeting_card(
         }
         card = card.child(strip);
     }
+
+    let st_qr = store.clone();
+    card = card.child(
+        div()
+            .id(ElementId::Name(SharedString::from(format!(
+                "grp-greet-qr-{gid}"
+            ))))
+            .w_full()
+            .pt(px(8.0))
+            .mt(px(2.0))
+            .border_t_1()
+            .border_color(pal.border)
+            .text_center()
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(pal.accent_fg)
+            .cursor_pointer()
+            .hover(move |s| s.text_color(pal.accent2))
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                st_qr.update(cx, |s, cx| {
+                    s.group_popup_open = true;
+                    s.group_popup_settings = false;
+                    s.group_popup_members = false;
+                    cx.notify();
+                });
+            })
+            .child(t(
+                lang,
+                "Xem thông tin & link tham gia nhóm",
+                "View group info & invite link",
+            )),
+    );
 
     div()
         .w_full()

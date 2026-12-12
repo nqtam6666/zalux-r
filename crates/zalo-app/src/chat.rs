@@ -4395,8 +4395,13 @@ impl AppCore {
             .and_then(Value::as_array)
             .map(|a| a.is_empty())
             .unwrap_or(true);
+        let desc_empty = out
+            .get("desc")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().is_empty())
+            .unwrap_or(true);
         let mut mg_raw_extra: Option<Value> = None;
-        if mems_empty && !used_getmg {
+        if (mems_empty || desc_empty) && !used_getmg {
             if let Ok(mg_raw) = fetch_getmg().await {
                 if has_valid_gi(&mg_raw) {
                     let mg_out = normalize_group_info(&mg_raw, &group_id);
@@ -4404,10 +4409,24 @@ impl AppCore {
                         .get("members")
                         .and_then(Value::as_array)
                         .is_some_and(|a| !a.is_empty());
-                    if mg_has_mems || out.get("name").and_then(Value::as_str).unwrap_or("").is_empty() {
+                    if (mems_empty && mg_has_mems)
+                        || out.get("name").and_then(Value::as_str).unwrap_or("").is_empty()
+                    {
                         raw = mg_raw;
                         out = mg_out;
                     } else {
+                        // Bổ sung `desc` (và `avatar`/`total` nếu thiếu) từ `getmg-v2` vì `getgi/v2`
+                        // thường bỏ trống mô tả nhóm.
+                        if desc_empty {
+                            if let Some(d) = mg_out
+                                .get("desc")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                            {
+                                out["desc"] = json!(d);
+                            }
+                        }
                         // Giữ thêm payload `getmg-v2` để trích `memVerList`/`memberIds`/`adminIds`
                         // cho các nhóm cộng đồng bật `lockViewMember = 1` (như THÔNG TIN BQT-BQL).
                         mg_raw_extra = Some(mg_raw);
@@ -4966,6 +4985,16 @@ impl AppCore {
     /// Đổi tên nhóm (`group/updateinfo`). Thành công thì persist registry:
     /// getlg/v3 có thể trả tên cũ tới vài lượt refresh sau.
     pub async fn rename_group(&self, group_id: &str, name: &str) -> Result<Value, String> {
+        self.update_group_info(group_id, name, None).await
+    }
+
+    /// Cập nhật tên và/hoặc mô tả nhóm (`POST /api/group/updateinfo`).
+    pub async fn update_group_info(
+        &self,
+        group_id: &str,
+        name: &str,
+        desc: Option<&str>,
+    ) -> Result<Value, String> {
         let group_id = normalize_group_id(group_id);
         let name = name.trim();
         if group_id.is_empty() || name.is_empty() {
@@ -4977,7 +5006,10 @@ impl AppCore {
         ctx.api_version = PC_API_VERSION;
         let host = zalo_core::api::resolve_host(&self.service_map_value(), &["group"])
             .unwrap_or_else(|| "https://tt-group-wpa.chat.zalo.me".to_string());
-        let payload = json!({ "grid": group_id, "gname": name, "imei": parts.imei });
+        let mut payload = json!({ "grid": group_id, "gname": name, "imei": parts.imei });
+        if let Some(d) = desc {
+            payload["gdesc"] = json!(d.trim());
+        }
         let out = zalo_core::api::pc_post(
             &ctx,
             &parts.secret,
@@ -4988,6 +5020,7 @@ impl AppCore {
         )
         .await
         .map_err(|e| e.to_string())?;
+        check_zalo_ec(&out, "Cập nhật thông tin nhóm")?;
         self.db.remember_group(&group_id, name, "", 0);
         Ok(out)
     }
@@ -7049,6 +7082,8 @@ fn normalize_group_info(raw: &Value, group_id: &str) -> Value {
         .get("desc")
         .or_else(|| info.get("gdesc"))
         .or_else(|| info.get("description"))
+        .or_else(|| info.get("groupDesc"))
+        .or_else(|| info.get("group_description"))
         .or_else(|| info.get("subDesc"))
         .or_else(|| info.get("status"))
         .and_then(|x| x.as_str())

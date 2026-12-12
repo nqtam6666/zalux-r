@@ -654,43 +654,61 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                 s.session_gen
             });
             // Đồng bộ nền `api::group_info` ngay (không bị chặn bởi debounce 3s của tin hệ thống)
-            // để lấy trọn vẹn tên, mô tả (`desc`), ảnh đại diện, sĩ số & danh sách thành viên mới nhất.
+            // để lấy trọn vẹn tên, mô tả (`desc`), ảnh đại diện, sĩ số & danh sách thành viên mới nhất,
+            // đồng thời kéo lại `/api/group/history` nếu nhóm đang mở để đồng bộ đủ thông báo hệ thống.
             let store_g = store.clone();
             let gtid = gid.clone();
+            let is_active_now = store.read(cx).active.as_deref() == Some(gid.as_str());
             cx.spawn(async move |cx: &mut AsyncApp| {
                 let gtid_bg = gtid.clone();
-                let Ok(mut g) = spawn_bg(async move { api::group_info(&gtid_bg).await }).await
-                else {
-                    return;
-                };
-                if g.id.is_empty() && g.members.is_empty() && g.total == 0 && g.name.is_empty() {
-                    return;
-                }
+                let (info_res, hist_res) = spawn_bg(async move {
+                    let g = api::group_info(&gtid_bg).await;
+                    let hist = if is_active_now {
+                        api::sync_history_remote(&gtid_bg).await.ok().flatten()
+                    } else {
+                        None
+                    };
+                    (g, hist)
+                })
+                .await
+                .unwrap_or_else(|_| (api::GroupInfo::default(), None));
+                let mut g = info_res;
+                let has_info = !(g.id.is_empty() && g.members.is_empty() && g.total == 0 && g.name.is_empty());
                 store_g.update(cx, |s, cx| {
                     if !s.logged_in || s.session_gen != sess_gen {
                         return;
                     }
-                    if let Some(th) = s.threads.iter_mut().find(|t| t.id == gtid) {
-                        if !g.name.trim().is_empty() {
-                            th.name = g.name.clone();
-                        }
-                        if !g.avatar.trim().is_empty() {
-                            th.avatar = g.avatar.clone();
-                        }
-                        if g.total > 0 {
-                            th.member = g.total;
-                        }
-                    }
-                    if g.members.is_empty() {
-                        if let Some(prev) = s.group_info_cache.get(&gtid) {
-                            if !prev.members.is_empty() {
-                                g.members = prev.members.clone();
+                    if has_info {
+                        if let Some(th) = s.threads.iter_mut().find(|t| t.id == gtid) {
+                            if !g.name.trim().is_empty() {
+                                th.name = g.name.clone();
+                            }
+                            if !g.avatar.trim().is_empty() {
+                                th.avatar = g.avatar.clone();
+                            }
+                            if g.total > 0 {
+                                th.member = g.total;
                             }
                         }
+                        if g.members.is_empty() {
+                            if let Some(prev) = s.group_info_cache.get(&gtid) {
+                                if !prev.members.is_empty() {
+                                    g.members = prev.members.clone();
+                                }
+                            }
+                        }
+                        s.cache_group_info(gtid.clone(), g.clone());
+                        if s.active.as_deref() == Some(gtid.as_str()) {
+                            s.set_group_info(g);
+                        }
                     }
-                    s.cache_group_info(gtid.clone(), g.clone());
-                    if s.active.as_deref() == Some(gtid.as_str()) {
-                        s.set_group_info(g);
+                    if s.active.as_deref() == Some(gtid.as_str()) && !s.has_newer {
+                        if let Some(mut fresh) = hist_res {
+                            crate::app::chat_actions::dedupe_messages(&mut fresh);
+                            if !fresh.is_empty() && s.messages != fresh {
+                                s.messages = fresh;
+                            }
+                        }
                     }
                     cx.notify();
                 });

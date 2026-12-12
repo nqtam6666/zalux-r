@@ -43,12 +43,246 @@ pub enum Row {
     },
 }
 
-/// Tin hệ thống: ghim/bỏ ghim/nhắc hẹn/nhắc việc/kết bạn mới… căn giữa, không bong bóng, không avatar.
+/// Phân loại chi tiết các thông báo/thẻ hệ thống trong hội thoại nhóm (kể cả tin ZInstant
+/// `chat.webcontent(.v2)` có `m.rich` từ lịch sử/đồng bộ Zalo) để luôn căn giữa chiều ngang hội thoại.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GroupSystemKind {
+    /// Thẻ "Bạn vừa tạo nhóm / Đặt tên nhóm / Vẫy tay chào / Xem mã QR tham gia nhóm".
+    GroupCreated,
+    /// Thẻ "Bạn đã đổi ảnh đại diện nhóm" (căn giữa kèm avatar tròn của nhóm).
+    AvatarChanged { avatar_url: String, label: String },
+    /// Thông báo hệ thống dạng pill căn giữa (thêm/xóa thành viên, rời nhóm, đổi tên/mô tả nhóm…).
+    Notice(String),
+}
+
+fn collect_rich_plain_lines(r: &zalo_app::rich::RichMessage) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut push_unique = |raw: &str| {
+        for part in raw.lines() {
+            let t = part.trim();
+            if t.is_empty() || t == "Thẻ Zalo" || t == "[Tin nhắn]" {
+                continue;
+            }
+            if !lines.iter().any(|x| x == t) {
+                lines.push(t.to_string());
+            }
+        }
+    };
+    push_unique(&r.title);
+    push_unique(&r.subtitle);
+    for blk in &r.blocks {
+        match blk {
+            zalo_app::rich::RichBlock::Heading(i)
+            | zalo_app::rich::RichBlock::Paragraph(i) => push_unique(&i.plain()),
+            zalo_app::rich::RichBlock::List(items) => {
+                for it in items {
+                    push_unique(&it.plain());
+                }
+            }
+            zalo_app::rich::RichBlock::Table(rows) => {
+                for (k, v) in rows {
+                    push_unique(k);
+                    push_unique(v);
+                }
+            }
+            zalo_app::rich::RichBlock::Button { label, .. } => push_unique(label),
+            zalo_app::rich::RichBlock::Image { .. } => {}
+        }
+    }
+    lines
+}
+
+fn has_vi_diacritics(s: &str) -> bool {
+    s.chars().any(|c| !c.is_ascii() && c.is_alphabetic())
+}
+
+fn pick_single_lang_notice(lines: &[String], lang: crate::i18n::Lang) -> String {
+    if lines.is_empty() {
+        return String::new();
+    }
+    if lines.len() == 1 {
+        return lines[0].clone();
+    }
+    match lang {
+        crate::i18n::Lang::Vi => {
+            if let Some(vi) = lines.iter().find(|l| has_vi_diacritics(l)) {
+                return vi.clone();
+            }
+        }
+        crate::i18n::Lang::En => {
+            if let Some(en) = lines.iter().find(|l| !has_vi_diacritics(l)) {
+                return en.clone();
+            }
+        }
+    }
+    lines[0].clone()
+}
+
+/// Nhận diện mọi tin thông báo/thẻ hệ thống nhóm (thêm/xóa thành viên, đổi tên, đổi ảnh đại diện,
+/// thẻ tạo nhóm mới) kể cả khi Zalo trả dưới dạng `chat.webcontent` / `chat.webcontent.v2` ZInstant.
+pub fn detect_group_system_kind(m: &Message, lang: crate::i18n::Lang) -> Option<GroupSystemKind> {
+    if m.attachment.is_some() || m.sticker.is_some() {
+        return None;
+    }
+
+    let mut lines: Vec<String> = Vec::new();
+    let txt_trim = m.text.trim();
+    if !txt_trim.is_empty() && txt_trim != "Thẻ Zalo" && txt_trim != "[Tin nhắn]" {
+        for part in txt_trim.lines() {
+            let t = part.trim();
+            if !t.is_empty() && !lines.iter().any(|x| x == t) {
+                lines.push(t.to_string());
+            }
+        }
+    }
+    if let Some(r) = m.rich.as_ref() {
+        for l in collect_rich_plain_lines(r) {
+            if !lines.iter().any(|x| x == &l) {
+                lines.push(l);
+            }
+        }
+    }
+
+    let combined = lines.join(" | ");
+    let low = combined.to_lowercase();
+    let raw_low = m.raw.to_lowercase();
+    let is_web_or_sys_kind = matches!(
+        m.kind.as_str(),
+        "system"
+            | "group.event"
+            | "chat.webcontent"
+            | "chat.webcontent.v2"
+            | "chat.list.action"
+            | "chat.ecard"
+            | "webchat"
+    ) || m.kind.starts_with("action.")
+        || m.kind.starts_with("group.");
+
+    if !is_web_or_sys_kind {
+        return None;
+    }
+
+    // 1. Thẻ chào tạo nhóm mới (ZInstant song ngữ: "Bạn vừa tạo nhóm" / "You just created group" / "Xem mã QR tham gia nhóm")
+    let is_created_card = low.contains("bạn vừa tạo nhóm")
+        || low.contains("you just created group")
+        || low.contains("you created the group")
+        || low.contains("xem mã qr tham gia nhóm")
+        || low.contains("view group invite qr code")
+        || ((low.contains("đặt tên nhóm") || low.contains("set group name"))
+            && (low.contains("vẫy tay chào") || low.contains("wave to hello")));
+    if is_created_card {
+        return Some(GroupSystemKind::GroupCreated);
+    }
+
+    // 2. Thẻ đổi ảnh đại diện nhóm ("Bạn đã đổi ảnh đại diện nhóm" / `act: update_avatar`)
+    let is_avatar_changed = low.contains("đổi ảnh đại diện nhóm")
+        || low.contains("changed the group avatar")
+        || low.contains("updated the group avatar")
+        || low.contains("changed group avatar")
+        || raw_low.contains("\"act\":\"update_avatar\"");
+    if is_avatar_changed {
+        let mut avatar_url = m
+            .rich
+            .as_ref()
+            .map(|r| r.banner.trim().to_string())
+            .filter(|u| !u.is_empty())
+            .unwrap_or_default();
+        if avatar_url.is_empty() {
+            if let Ok(v) = serde_json::from_str::<serde_json::Value>(&m.raw) {
+                if let Some(u) = v
+                    .get("avatar")
+                    .or_else(|| v.get("avt"))
+                    .and_then(|x| x.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    avatar_url = u.to_string();
+                }
+            }
+        }
+        let matching_lines: Vec<String> = lines
+            .iter()
+            .filter(|l| {
+                let ll = l.to_lowercase();
+                ll.contains("ảnh đại diện") || ll.contains("avatar")
+            })
+            .cloned()
+            .collect();
+        let label = if !matching_lines.is_empty() {
+            pick_single_lang_notice(&matching_lines, lang)
+        } else {
+            crate::i18n::t(
+                lang,
+                "Bạn đã đổi ảnh đại diện nhóm",
+                "You changed the group avatar",
+            )
+            .to_string()
+        };
+        return Some(GroupSystemKind::AvatarChanged { avatar_url, label });
+    }
+
+    // 3. Các thông báo sự kiện nhóm khác (thêm/xóa thành viên, rời nhóm, đổi tên/mô tả/cài đặt nhóm)
+    let is_group_event_text = m.kind == "group.event"
+        || m.kind.starts_with("action.group.")
+        || raw_low.contains("msginfo.actionlist")
+        || low.contains("thêm vào nhóm")
+        || low.contains("added to the group")
+        || (low.contains("added ") && low.contains("to the group"))
+        || low.contains("xóa khỏi nhóm")
+        || low.contains("xoá khỏi nhóm")
+        || low.contains("removed from the group")
+        || (low.contains("removed ") && low.contains("from the group"))
+        || low.contains("rời khỏi nhóm")
+        || low.contains("left the group")
+        || low.contains("đã tham gia nhóm")
+        || low.contains("joined the group")
+        || low.contains("đổi tên nhóm")
+        || low.contains("changed the group name")
+        || low.contains("renamed the group")
+        || low.contains("cập nhật mô tả nhóm")
+        || low.contains("updated the group description")
+        || low.contains("làm phó nhóm")
+        || low.contains("gỡ quyền phó nhóm")
+        || low.contains("trưởng nhóm mới")
+        || low.contains("bị chặn khỏi nhóm")
+        || low.contains("cài đặt nhóm")
+        || low.contains("link tham gia nhóm")
+        || low.contains("nhóm đã bị giải tán");
+
+    if is_group_event_text {
+        // Loại bỏ tin bình chọn hoặc nhắc hẹn để các card chuyên biệt phía dưới xử lý.
+        if m.kind == "group.poll"
+            || low.contains("bình chọn:")
+            || m.raw.contains("pollDetail")
+            || m.raw.contains("action.open.reminder")
+        {
+            return None;
+        }
+        // Không nuốt tin nhắn thường của user (chỉ nhận tin `group.event`/`action.*`/`msginfo.actionlist`
+        // hoặc tin `chat.webcontent(.v2)`/`chat.list.action`/`chat.ecard` do hệ thống Zalo sinh ra).
+        let is_system_origin = m.kind != "webchat"
+            || raw_low.contains("msginfo.actionlist")
+            || raw_low.contains("\"action\":");
+        if is_system_origin {
+            let clean = pick_single_lang_notice(&lines, lang);
+            if !clean.is_empty() {
+                return Some(GroupSystemKind::Notice(clean));
+            }
+        }
+    }
+
+    None
+}
+
+/// Tin hệ thống: ghim/bỏ ghim/nhắc hẹn/nhắc việc/kết bạn mới/sự kiện nhóm… căn giữa, không bong bóng, không avatar.
 /// Lưu ý: `chat.list.action` của OA (Báo Mới, Zalo OA, VinaPhone… với
 /// `attType: "l.a.header.only"`) có `m.rich` renderable và KHÔNG phải tin hệ
 /// thống — phải đi qua `RichCard` để hiển thị banner + tiêu đề + nút mở.
 pub fn is_system(m: &Message) -> bool {
     if m.kind == "system" || m.kind == "group.event" || m.kind.starts_with("action.") {
+        return true;
+    }
+    if detect_group_system_kind(m, crate::i18n::Lang::Vi).is_some() {
         return true;
     }
     if m.kind == "chat.list.action" {
@@ -742,5 +976,59 @@ mod tests {
         assert_eq!(media_run_for_idx(&msgs, false, 1), vec![1, 2, 3]);
         assert_eq!(media_run_for_idx(&msgs, false, 2), vec![1, 2, 3]);
         assert_eq!(media_run_for_idx(&msgs, false, 3), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn group_webcontent_notices_and_greeting_cards_classify_as_centered_system() {
+        let mut add_msg = msg(1_700_000_000_000, true, "", "Thẻ Zalo");
+        add_msg.kind = "chat.webcontent.v2".into();
+        add_msg.rich = Some(zalo_app::rich::RichMessage {
+            title: "Anh Tú Atus, Đô La được bạn thêm vào nhóm.".into(),
+            source: zalo_app::rich::RichSource::ZinstantLocal,
+            ..Default::default()
+        });
+        assert!(is_system(&add_msg));
+        assert_eq!(
+            detect_group_system_kind(&add_msg, crate::i18n::Lang::Vi),
+            Some(GroupSystemKind::Notice(
+                "Anh Tú Atus, Đô La được bạn thêm vào nhóm.".into()
+            ))
+        );
+
+        let mut created_msg = msg(1_700_000_001_000, true, "", "Thẻ Zalo");
+        created_msg.kind = "chat.webcontent.v2".into();
+        created_msg.rich = Some(zalo_app::rich::RichMessage {
+            title: "Đặt tên nhóm".into(),
+            subtitle: "Bạn vừa tạo nhóm\nYou just created group\nVẫy tay chào\nXem mã QR tham gia nhóm".into(),
+            banner: "https://example.test/cam.png".into(),
+            source: zalo_app::rich::RichSource::ZinstantLocal,
+            ..Default::default()
+        });
+        assert!(is_system(&created_msg));
+        assert_eq!(
+            detect_group_system_kind(&created_msg, crate::i18n::Lang::Vi),
+            Some(GroupSystemKind::GroupCreated)
+        );
+
+        let mut avt_msg = msg(1_700_000_002_000, true, "", "Thẻ Zalo");
+        avt_msg.kind = "chat.webcontent.v2".into();
+        avt_msg.rich = Some(zalo_app::rich::RichMessage {
+            title: "Bạn đã đổi ảnh đại diện nhóm".into(),
+            banner: "https://example.test/group-avt.jpg".into(),
+            source: zalo_app::rich::RichSource::ZinstantLocal,
+            ..Default::default()
+        });
+        assert!(is_system(&avt_msg));
+        assert_eq!(
+            detect_group_system_kind(&avt_msg, crate::i18n::Lang::Vi),
+            Some(GroupSystemKind::AvatarChanged {
+                avatar_url: "https://example.test/group-avt.jpg".into(),
+                label: "Bạn đã đổi ảnh đại diện nhóm".into(),
+            })
+        );
+
+        // Tin nhắn thường của người dùng gõ chữ "đổi tên nhóm" KHÔNG được biến thành system pill!
+        let normal_user_msg = msg(1_700_000_003_000, true, "", "Anh đổi tên nhóm giúp em nhé");
+        assert!(!is_system(&normal_user_msg));
     }
 }
