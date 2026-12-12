@@ -1,5 +1,6 @@
 fn main() {
     println!("cargo:rerun-if-changed=packaging/windows/zalux-r.rc");
+    println!("cargo:rerun-if-changed=packaging/windows/zalux-r.manifest");
     println!("cargo:rerun-if-changed=assets/zalux.ico");
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {

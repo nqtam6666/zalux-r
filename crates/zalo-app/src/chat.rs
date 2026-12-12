@@ -5991,6 +5991,7 @@ impl AppCore {
         )
         .await
         .map_err(|e| e.to_string())?;
+        check_zalo_ec(&raw, "Tìm theo số điện thoại")?;
         let data = raw.get("data").unwrap_or(&raw);
         let uid = id_text(data.get("uid").or_else(|| data.get("userId")));
         if uid.is_empty() {

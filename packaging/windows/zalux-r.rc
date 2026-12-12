@@ -1,2 +1,3 @@
-// Windows executable icon resource
+// Windows executable icon & asInvoker UAC manifest (prevents UIPI blocking Unikey/EVKey IMEs)
 1 ICON "../../assets/zalux.ico"
+1 24 "zalux-r.manifest"

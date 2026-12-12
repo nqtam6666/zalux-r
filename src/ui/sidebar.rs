@@ -501,6 +501,27 @@ fn is_four_digit_pin(q: &str) -> bool {
     q.len() == 4 && q.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Kiểm tra xem chuỗi tìm kiếm có phải là số điện thoại hợp lệ (9–12 chữ số, chấp nhận khoảng trắng/`-`/`.`/`+`) hay không.
+fn looks_like_phone_query(q: &str) -> Option<String> {
+    let trimmed = q.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let body = trimmed.strip_prefix('+').unwrap_or(trimmed);
+    if !body
+        .chars()
+        .all(|c| c.is_ascii_digit() || matches!(c, ' ' | '-' | '.' | '(' | ')'))
+    {
+        return None;
+    }
+    let digits: String = body.chars().filter(|c| c.is_ascii_digit()).collect();
+    if (9..=12).contains(&digits.len()) {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Thực thể GPUI `SidebarView`
 // ---------------------------------------------------------------------------
@@ -520,6 +541,10 @@ pub struct SidebarView {
     search_loading: bool,
     search_cursor: usize,
     search_quick_targets: Vec<(String, bool)>,
+    phone_lookup_query: String,
+    phone_lookup_loading: bool,
+    phone_lookup_result: Option<api::UserProfileDetail>,
+    phone_lookup_error: String,
     last_search_sync: String,
     last_search_open: bool,
     last_filter_key: (bool, bool, bool, bool, Option<i64>),
@@ -583,6 +608,10 @@ impl SidebarView {
             search_loading: false,
             search_cursor: 0,
             search_quick_targets: Vec::new(),
+            phone_lookup_query: String::new(),
+            phone_lookup_loading: false,
+            phone_lookup_result: None,
+            phone_lookup_error: String::new(),
             last_search_sync: initial_search,
             last_search_open: initial_search_open,
             last_filter_key: (false, false, false, false, None),
@@ -653,6 +682,13 @@ impl SidebarView {
                 let val = state.read(cx).value().to_string();
                 self.last_search_sync = val.clone();
                 self.search_cursor = 0;
+                if looks_like_phone_query(&val).as_deref() != Some(self.phone_lookup_query.as_str())
+                {
+                    self.phone_lookup_query.clear();
+                    self.phone_lookup_loading = false;
+                    self.phone_lookup_result = None;
+                    self.phone_lookup_error.clear();
+                }
                 let trimmed_empty = val.trim().is_empty();
                 if trimmed_empty {
                     self.search_quick_targets.clear();
@@ -790,6 +826,17 @@ impl SidebarView {
                         }
                     }
                     return;
+                }
+                // Nếu người dùng gõ số điện thoại (9–12 chữ số) và nhấn Enter khi chưa có kết quả khớp cục bộ:
+                // gọi API chính thức `find_user_by_phone` (tôn trọng cài đặt quyền riêng tư Zalo).
+                if let Some(phone_digits) = looks_like_phone_query(&q) {
+                    if self.search_quick_targets.is_empty()
+                        && !self.phone_lookup_loading
+                        && self.phone_lookup_query != phone_digits
+                    {
+                        self.trigger_sidebar_phone_lookup(phone_digits, cx);
+                        return;
+                    }
                 }
                 // Nhấn Enter mở nhanh kết quả đang chọn bằng phím mũi tên (mặc định mục đầu tiên).
                 if let Some((target_id, is_friend_only)) = self
@@ -932,11 +979,65 @@ impl SidebarView {
         .detach();
     }
 
+    fn trigger_sidebar_phone_lookup(&mut self, phone_digits: String, cx: &mut Context<Self>) {
+        if phone_digits.is_empty() || self.phone_lookup_loading {
+            return;
+        }
+        let (logged_in, sess_gen) = {
+            let s = self.store.read(cx);
+            (s.logged_in, s.session_gen)
+        };
+        if !logged_in {
+            return;
+        }
+        self.phone_lookup_query = phone_digits.clone();
+        self.phone_lookup_loading = true;
+        self.phone_lookup_result = None;
+        self.phone_lookup_error.clear();
+        cx.notify();
+
+        let store = self.store.clone();
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            let phone_bg = phone_digits.clone();
+            let res = spawn_bg(async move { api::find_user_by_phone(&phone_bg).await }).await;
+            let _ = this.update(cx, |view, cx| {
+                let s = store.read(cx);
+                if !s.logged_in
+                    || s.session_gen != sess_gen
+                    || view.phone_lookup_query != phone_digits
+                {
+                    return;
+                }
+                view.phone_lookup_loading = false;
+                match res {
+                    Ok(Ok(user)) => {
+                        view.phone_lookup_result = Some(user);
+                        view.phone_lookup_error.clear();
+                    }
+                    Ok(Err(err)) => {
+                        view.phone_lookup_result = None;
+                        view.phone_lookup_error = err;
+                    }
+                    Err(err) => {
+                        view.phone_lookup_result = None;
+                        view.phone_lookup_error = err.to_string();
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_seq = self.search_seq.wrapping_add(1);
         self.search_loading = false;
         self.search_cursor = 0;
         self.search_quick_targets.clear();
+        self.phone_lookup_query.clear();
+        self.phone_lookup_loading = false;
+        self.phone_lookup_result = None;
+        self.phone_lookup_error.clear();
         self.last_search_sync.clear();
         self.search_input.update(cx, |st, cx| {
             st.set_value("", window, cx);
@@ -2248,11 +2349,214 @@ impl SidebarView {
         let msg_shown = global_limit.min(msg_total);
         let has_more_msgs = msg_shown < msg_total;
 
+        let phone_candidate = if scope == 0 || scope == 1 {
+            looks_like_phone_query(&q)
+        } else {
+            None
+        };
+
         let nothing = matched_threads.is_empty()
             && matched_friends.is_empty()
             && matched_msgs.is_empty()
             && pin_unlock_matches.is_empty()
+            && phone_candidate.is_none()
             && !self.search_loading;
+
+        // 0) Tìm tài khoản Zalo qua số điện thoại chính thức (`/api/friend/profile/get`, #33)
+        if let Some(phone_digits) = phone_candidate {
+            let searched_same = self.phone_lookup_query == phone_digits;
+            let mut phone_sec = div()
+                .flex_shrink_0()
+                .px(px(12.0))
+                .pt(px(10.0))
+                .pb(px(8.0))
+                .border_b_1()
+                .border_color(pal.border)
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(section_title(
+                    t(lang, "Tìm qua số điện thoại", "Find by phone number"),
+                    pal,
+                ));
+
+            if searched_same && self.phone_lookup_loading {
+                phone_sec = phone_sec.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(pal.surface2)
+                        .text_size(px(12.5))
+                        .text_color(pal.muted)
+                        .child(t(
+                            lang,
+                            "Đang tìm tài khoản Zalo…",
+                            "Looking up Zalo account…",
+                        )),
+                );
+            } else if searched_same && self.phone_lookup_result.is_some() {
+                if let Some(ref u) = self.phone_lookup_result {
+                    let uid_card = u.uid.clone();
+                    let name_card = if u.name.trim().is_empty() {
+                        u.zalo_name.clone()
+                    } else {
+                        u.name.clone()
+                    };
+                    let av_card = u.avatar.clone();
+                    let av = render_avatar(
+                        &self.store,
+                        &av_card,
+                        &name_card,
+                        38.0,
+                        u.online,
+                        pal,
+                        cx,
+                    );
+                    let uid_chat = uid_card.clone();
+                    let name_chat = name_card.clone();
+                    let av_chat = av_card.clone();
+                    let st_card = self.store.clone();
+                    let st_chat = self.store.clone();
+                    let sub_lbl = if u.is_friend {
+                        t(lang, "Bạn bè", "Friend")
+                    } else {
+                        t(lang, "Người dùng Zalo · Bấm để xem hồ sơ", "Zalo user · Click to view profile")
+                    };
+                    phone_sec = phone_sec.child(
+                        div()
+                            .id("sr-phone-result")
+                            .w_full()
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(10.0))
+                            .bg(pal.surface2)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .items_center()
+                            .gap(px(10.0))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                st_card.update(cx, |s, cx| {
+                                    s.person_card = Some(api::GroupMember {
+                                        uid: uid_card.clone(),
+                                        global: String::new(),
+                                        name: name_card.clone(),
+                                        avatar: av_card.clone(),
+                                        admin: false,
+                                    });
+                                    cx.notify();
+                                });
+                            })
+                            .child(av)
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(pal.text)
+                                            .truncate()
+                                            .child(name_chat.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(11.5))
+                                            .text_color(pal.muted)
+                                            .truncate()
+                                            .child(sub_lbl),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .id("sr-phone-chat-btn")
+                                    .px(px(9.0))
+                                    .py(px(5.0))
+                                    .rounded(px(7.0))
+                                    .bg(pal.accent_soft)
+                                    .border_1()
+                                    .border_color(pal.accent)
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(pal.accent_fg)
+                                    .cursor_pointer()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        let uid_open = uid_chat.clone();
+                                        let _ = (&name_chat, &av_chat);
+                                        this.close_search(window, cx);
+                                        social_actions::open_direct_chat(
+                                            st_chat.clone(),
+                                            uid_open,
+                                            cx,
+                                        );
+                                    }))
+                                    .child(t(lang, "Nhắn tin", "Message")),
+                            ),
+                    );
+                }
+            } else {
+                let digits_go = phone_digits.clone();
+                let label = if lang.is_en() {
+                    format!("Search Zalo account for \"{q}\"")
+                } else {
+                    format!("Tìm tài khoản Zalo cho số \"{q}\"")
+                };
+                phone_sec = phone_sec.child(
+                    div()
+                        .id("sr-phone-lookup-btn")
+                        .w_full()
+                        .px(px(10.0))
+                        .py(px(8.0))
+                        .rounded(px(10.0))
+                        .bg(pal.accent_soft)
+                        .border_1()
+                        .border_color(hexa(0x0b7cff, 0.28))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface3))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.trigger_sidebar_phone_lookup(digits_go.clone(), cx);
+                        }))
+                        .child(icon(IconKind::Phone, 15.0, pal.accent_fg))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.accent_fg)
+                                .truncate()
+                                .child(label),
+                        )
+                        .child(icon(IconKind::ChevronRight, 12.0, pal.accent_fg)),
+                );
+                if searched_same && !self.phone_lookup_error.is_empty() {
+                    phone_sec = phone_sec.child(
+                        div()
+                            .px(px(4.0))
+                            .text_size(px(11.5))
+                            .text_color(pal.danger)
+                            .child(self.phone_lookup_error.clone()),
+                    );
+                }
+            }
+            scroll = scroll.child(phone_sec);
+        }
 
         // 1) Mục ưu tiên nếu vừa nhập đúng PIN 4 số: Hội thoại ẩn (N)
         if !pin_unlock_matches.is_empty() {
@@ -6105,5 +6409,20 @@ mod tests {
         qlist.sort_by_key(|th| search_thread_rank(th, "quân"));
         let qids: Vec<&str> = qlist.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(qids, vec!["u_recent", "u_older", "u_quang", "u_empty"]);
+    }
+
+    #[test]
+    fn phone_query_detector_accepts_vn_numbers_and_rejects_pins_or_names() {
+        assert_eq!(
+            looks_like_phone_query("0912 345 678").as_deref(),
+            Some("0912345678")
+        );
+        assert_eq!(
+            looks_like_phone_query("+84 912-345-678").as_deref(),
+            Some("84912345678")
+        );
+        assert_eq!(looks_like_phone_query("1234"), None);
+        assert_eq!(looks_like_phone_query("09123abc78"), None);
+        assert_eq!(looks_like_phone_query("Nguyễn An"), None);
     }
 }
