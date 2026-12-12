@@ -56,6 +56,7 @@ pub struct AppStore {
     pub search_msg_filter: Option<&'static str>,
     pub recent_searches: Vec<String>,
     pub recent_searches_loaded: bool,
+    pub recent_searches_version: u64,
     pub only_unread: bool,
     pub only_groups: bool,
     pub stranger_filter: bool,
@@ -303,6 +304,7 @@ impl AppStore {
             search_msg_filter: None,
             recent_searches: Vec::new(),
             recent_searches_loaded: false,
+            recent_searches_version: 0,
             only_unread: false,
             only_groups: false,
             stranger_filter: false,
@@ -697,6 +699,7 @@ impl AppStore {
         self.conv_labels.clear();
         self.recent_searches.clear();
         self.recent_searches_loaded = false;
+        self.recent_searches_version = self.recent_searches_version.wrapping_add(1);
         self.unlocked_hidden.clear();
 
         self.sticker_open = false;

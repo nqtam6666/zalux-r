@@ -464,18 +464,21 @@ fn push_recent_search(store: &mut AppStore, tid: String) {
     store.recent_searches.insert(0, tid);
     store.recent_searches.truncate(10);
     store.recent_searches_loaded = true;
+    store.recent_searches_version = store.recent_searches_version.wrapping_add(1);
     api::save_recent_searches(&store.recent_searches);
 }
 
 fn remove_recent_search(store: &mut AppStore, tid: &str) {
     store.recent_searches.retain(|x| x != tid);
     store.recent_searches_loaded = true;
+    store.recent_searches_version = store.recent_searches_version.wrapping_add(1);
     api::save_recent_searches(&store.recent_searches);
 }
 
 fn clear_recent_searches(store: &mut AppStore) {
     store.recent_searches.clear();
     store.recent_searches_loaded = true;
+    store.recent_searches_version = store.recent_searches_version.wrapping_add(1);
     api::save_recent_searches(&store.recent_searches);
 }
 
@@ -597,15 +600,21 @@ impl SidebarView {
     ) {
         match event {
             InputEvent::Focus => {
-                let (need_contacts, need_recents, sess_gen) = self.store.update(cx, |s, cx| {
-                    s.search_open = true;
-                    let need_r = !s.recent_searches_loaded && s.logged_in;
-                    if need_r {
-                        s.recent_searches_loaded = true;
-                    }
-                    cx.notify();
-                    (s.friends.is_empty(), need_r, s.session_gen)
-                });
+                let (need_contacts, need_recents, sess_gen, load_ver) =
+                    self.store.update(cx, |s, cx| {
+                        s.search_open = true;
+                        let need_r = !s.recent_searches_loaded && s.logged_in;
+                        if need_r {
+                            s.recent_searches_loaded = true;
+                        }
+                        cx.notify();
+                        (
+                            s.friends.is_empty(),
+                            need_r,
+                            s.session_gen,
+                            s.recent_searches_version,
+                        )
+                    });
                 if need_contacts {
                     social_actions::load_contacts_now(self.store.clone(), cx);
                 }
@@ -621,7 +630,10 @@ impl SidebarView {
                         .unwrap_or_default();
                         if !loaded.is_empty() {
                             store_c.update(cx, |s, cx| {
-                                if !s.logged_in || s.session_gen != sess_gen {
+                                if !s.logged_in
+                                    || s.session_gen != sess_gen
+                                    || s.recent_searches_version != load_ver
+                                {
                                     return;
                                 }
                                 for id in loaded {
@@ -642,6 +654,9 @@ impl SidebarView {
                 self.last_search_sync = val.clone();
                 self.search_cursor = 0;
                 let trimmed_empty = val.trim().is_empty();
+                if trimmed_empty {
+                    self.search_quick_targets.clear();
+                }
                 self.store.update(cx, |s, cx| {
                     s.search = val.clone();
                     if trimmed_empty {
@@ -920,6 +935,8 @@ impl SidebarView {
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_seq = self.search_seq.wrapping_add(1);
         self.search_loading = false;
+        self.search_cursor = 0;
+        self.search_quick_targets.clear();
         self.last_search_sync.clear();
         self.search_input.update(cx, |st, cx| {
             st.set_value("", window, cx);
@@ -941,6 +958,8 @@ impl SidebarView {
     fn clear_search_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_seq = self.search_seq.wrapping_add(1);
         self.search_loading = false;
+        self.search_cursor = 0;
+        self.search_quick_targets.clear();
         self.last_search_sync.clear();
         self.search_input.update(cx, |st, cx| {
             st.set_value("", window, cx);
@@ -1861,6 +1880,8 @@ impl SidebarView {
 
         // --- Trường hợp 1: Chưa nhập từ khoá -> Lọc nhanh (Nhắc bạn / Biểu cảm) & Tìm gần đây ---
         if q.is_empty() {
+            self.search_quick_targets.clear();
+            self.search_cursor = 0;
             let mentions_on = active_msg_filter == Some("mentions");
             let reacts_on = active_msg_filter == Some("reactions");
 

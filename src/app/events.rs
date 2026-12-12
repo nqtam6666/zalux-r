@@ -1,7 +1,7 @@
 //! Bơm sự kiện realtime (Tokio -> GPUI `Entity<AppStore>`), khôi phục phiên đăng nhập,
 //! điều phối sự kiện QR, tin nhắn, cuộc gọi 1-1 / nhóm, đồng bộ, và sự kiện desktop shell.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -41,6 +41,27 @@ fn reset_last_sync_reload() {
     if let Ok(mut g) = last_sync_reload_slot().lock() {
         *g = (None, Instant::now());
     }
+}
+
+/// Debounce 3 giây theo `group_id` cho việc gọi `api::group_info` khi có tin nhắn hệ thống
+/// trong nhóm đang mở, tránh gửi nhiều request liên tiếp ở nhóm đông người.
+fn should_refresh_group_info_on_sys_msg(gid: &str) -> bool {
+    static LAST_GROUP_INFO_SYS_REFRESH: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+    let map = LAST_GROUP_INFO_SYS_REFRESH.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut g) = map.lock() else {
+        return true;
+    };
+    let now = Instant::now();
+    if g.get(gid)
+        .is_some_and(|prev| now.saturating_duration_since(*prev) < Duration::from_secs(3))
+    {
+        return false;
+    }
+    if g.len() > 256 {
+        g.retain(|_, ts| now.saturating_duration_since(*ts) < Duration::from_secs(10));
+    }
+    g.insert(gid.to_string(), now);
+    true
 }
 
 fn clear_all_static_ui_caches() {
@@ -1611,7 +1632,7 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                             s.active_thread().map(|t| t.group).unwrap_or(false),
                         )
                     };
-                    if is_group {
+                    if is_group && should_refresh_group_info_on_sys_msg(&tid) {
                         let store_g = store.clone();
                         let gtid = tid.clone();
                         cx.spawn(async move |cx: &mut AsyncApp| {
@@ -1649,8 +1670,9 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 }
             } else if m.mine && is_latest_in_thread {
                 let tid2 = tid.clone();
+                let msg_ts = m.ts;
                 spawn_bg(async move {
-                    api::clear_unread_local(&tid2).await;
+                    api::clear_unread_local_if_latest(&tid2, msg_ts).await;
                 });
             } else if !m.mine {
                 let tid2 = tid.clone();
@@ -2084,7 +2106,7 @@ pub fn update_thread_from_message(
 ) -> bool {
     let (found, is_latest) = store.update(cx, |s, cx| {
         let mut found = false;
-        let mut is_latest = true;
+        let mut is_latest = false;
         for t in s.threads.iter_mut() {
             if t.id == tid {
                 found = true;
@@ -2126,7 +2148,7 @@ pub fn update_thread_from_message(
     if !found {
         chat_actions::load_threads(store.clone(), cx);
     }
-    is_latest
+    found && is_latest
 }
 
 // ---------------------------------------------------------------------------

@@ -460,13 +460,24 @@ pub async fn save_file_dialog_native(
 }
 
 fn spawn_shell_open(target: String) {
-    std::thread::spawn(move || {
+    tokio_rt().spawn_blocking(move || {
         #[cfg(target_os = "windows")]
         {
             use std::ffi::OsStr;
             use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::System::Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            };
             use windows_sys::Win32::UI::Shell::ShellExecuteW;
             use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+            let hr = unsafe {
+                CoInitializeEx(
+                    std::ptr::null_mut(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                )
+            };
+            let com_inited = hr >= 0;
 
             let verb: Vec<u16> = OsStr::new("open")
                 .encode_wide()
@@ -486,6 +497,11 @@ fn spawn_shell_open(target: String) {
                     SW_SHOWNORMAL,
                 )
             };
+            if com_inited {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
             if (res as isize) <= 32 {
                 let _ = open::that_detached(&target);
             }

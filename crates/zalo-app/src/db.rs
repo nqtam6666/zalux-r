@@ -945,6 +945,10 @@ fn init_schema(conn: &rusqlite::Connection) -> Result<(), String> {
             "CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts DESC)",
             [],
         );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_me_active_thread ON messages(thread_id) WHERE direction = 'me' AND COALESCE(trashed, 0) = 0",
+            [],
+        );
         // Backfill 1 lần `sender_uid` từ cột `sender` cho các dòng còn giữ UID số hoặc globalId 32 ký tự.
         let sender_uid_done = conn
             .query_row(
@@ -11759,6 +11763,33 @@ mod tests {
         assert_eq!(
             senders.get("g9"),
             Some(&(false, "Lan Anh".to_string()))
+        );
+    }
+
+    #[test]
+    fn threads_with_my_messages_uses_partial_covering_index() {
+        let dir = TempDir::new("me_active_thread_idx");
+        let db = Db::open(&dir.0).expect("open");
+        db.cache_message("t_me", "me", "Me", "hi", 1000, Some("m1"), None, "webchat", "");
+        db.cache_message("t_them", "them", "Other", "yo", 1001, Some("m2"), None, "webchat", "");
+        let mine = db.threads_with_my_messages();
+        assert!(mine.contains("t_me"));
+        assert!(!mine.contains("t_them"));
+
+        let plan: Vec<String> = db
+            .with_read(|conn| {
+                let mut st = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN SELECT DISTINCT thread_id FROM messages WHERE direction = 'me' AND COALESCE(trashed, 0) = 0",
+                    )
+                    .expect("prepare");
+                let rows = st.query_map([], |r| r.get::<_, String>(3)).expect("query");
+                rows.flatten().collect()
+            })
+            .expect("explain");
+        assert!(
+            plan.iter().any(|line| line.contains("idx_messages_me_active_thread")),
+            "truy vấn threads_with_my_messages phải dùng partial covering index idx_messages_me_active_thread, nhận được: {plan:?}"
         );
     }
 }

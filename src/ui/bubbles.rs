@@ -225,15 +225,25 @@ pub fn parse_quote(content: &Value) -> Option<QuoteInfo> {
         .filter(|s| !s.trim().is_empty())
     {
         if let Ok(att_v) = serde_json::from_str::<Value>(att_str.trim()) {
+            let is_safe_media_thumb = |u: &str| -> bool {
+                let low = u.to_ascii_lowercase();
+                is_zalo_internal_media_url(u)
+                    && !low.contains("dlfl.vn")
+                    && !low.contains("file-stal")
+                    && !low.ends_with(".mp4")
+            };
             if thumb.is_empty() {
                 thumb = att_v
                     .get("thumb")
-                    .or_else(|| att_v.get("href"))
                     .and_then(Value::as_str)
                     .map(str::trim)
-                    .filter(|u| {
-                        let low = u.to_ascii_lowercase();
-                        !low.contains("dlfl.vn") && !low.contains("file-stal") && !low.ends_with(".mp4")
+                    .filter(|u| is_safe_media_thumb(u))
+                    .or_else(|| {
+                        att_v
+                            .get("href")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|u| is_safe_media_thumb(u))
                     })
                     .unwrap_or("")
                     .to_string();
@@ -1118,25 +1128,34 @@ pub fn recalled_orig_media(m: &api::Message) -> Option<(String, String, bool)> {
         return None;
     }
     let v: Value = serde_json::from_str(&m.raw).ok()?;
-    let orig_type = v.get("orig_type").and_then(|x| x.as_str()).unwrap_or("");
+    let orig_type = v
+        .get("orig_type")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !orig_type.is_empty()
+        && !matches!(orig_type, "chat.photo" | "chat.gif" | "chat.video.msg")
+    {
+        return None;
+    }
     let extract = |cv: &Value| -> Option<(String, String, bool)> {
         let href = cv.get("href").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
         let thumb = cv.get("thumb").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
         if href.is_empty() && thumb.is_empty() {
             return None;
         }
-        let is_file = orig_type == "share.file"
-            || orig_type == "chat.file"
-            || href.contains("dlfl.vn");
-        if is_file {
+        let low_href = href.to_ascii_lowercase();
+        if low_href.contains("dlfl.vn") || low_href.contains("file-stal") {
             return None;
         }
+        let href_is_zalo_media = !href.is_empty() && is_zalo_internal_media_url(href);
+        let thumb_is_zalo_media = !thumb.is_empty() && is_zalo_internal_media_url(thumb);
         let is_video = orig_type == "chat.video.msg"
-            || href.to_ascii_lowercase().contains(".mp4")
-            || href.contains("video");
-        let is_photo = orig_type == "chat.photo"
-            || orig_type == "chat.gif"
-            || (!is_video && (href.contains("zdn.vn") || href.contains("zadn.vn") || !thumb.is_empty()));
+            || (orig_type.is_empty()
+                && href_is_zalo_media
+                && (low_href.contains(".mp4") || low_href.contains("video-stal")));
+        let is_photo = matches!(orig_type, "chat.photo" | "chat.gif")
+            || (orig_type.is_empty() && !is_video && (href_is_zalo_media || thumb_is_zalo_media));
         if !is_video && !is_photo {
             return None;
         }
@@ -7159,6 +7178,44 @@ mod tests {
                 "https://f-zalo.zdn.vn/clip_thumb.jpg".to_string(),
                 true,
             ))
+        );
+
+        // Link preview web (chat.recommended / webchat có OG thumb hoặc chứa chữ "video") không được nhận nhầm là ảnh/video.
+        let orig_link = serde_json::json!({
+            "href": "https://example.com/watch-video/123",
+            "thumb": "https://cdn.example.com/og-preview.jpg",
+        })
+        .to_string();
+        let m_link = api::Message {
+            raw: serde_json::json!({
+                "orig_type": "chat.recommended",
+                "orig_text": "https://example.com/watch-video/123",
+                "orig_content": orig_link,
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        assert_eq!(recalled_orig_media(&m_link), None);
+    }
+
+    #[test]
+    fn parse_quote_rejects_external_web_href_as_thumb() {
+        let v = serde_json::json!({
+            "quote": {
+                "owner": "Alice",
+                "msg": "Check this article",
+                "attach": serde_json::json!({
+                    "href": "https://news.example.com/article",
+                    "thumb": "https://news.example.com/og.jpg",
+                    "title": "News"
+                }).to_string()
+            }
+        });
+        let q = parse_quote(&v).expect("quote");
+        assert!(
+            q.thumb.is_empty(),
+            "external web URL must not be placed in quote thumb: {}",
+            q.thumb
         );
     }
 

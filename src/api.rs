@@ -784,6 +784,7 @@ pub fn threads_local_instant() -> Vec<Thread> {
         .map(|r| r.id.clone())
         .collect();
     let (previews, sender_meta) = core().db.latest_preview_and_sender_batch(&ids, &names);
+    let my_msg_threads = core().db.threads_with_my_messages();
     if let Some(cloud_id) = convs
         .iter()
         .find(|r| r.conv_type == "cloud" && !r.id.trim().is_empty())
@@ -853,6 +854,7 @@ pub fn threads_local_instant() -> Vec<Thread> {
                 .get(&r.id)
                 .cloned()
                 .unwrap_or((false, String::new()));
+            let has_my_msg = last_mine || my_msg_threads.contains(&r.id);
             Thread {
                 id: r.id,
                 name,
@@ -873,7 +875,7 @@ pub fn threads_local_instant() -> Vec<Thread> {
                 hidden: r.hidden,
                 archived: false,
                 last_mine,
-                has_my_msg: last_mine,
+                has_my_msg,
                 last_sender,
                 label_ids: Vec::new(),
                 member: r.member_count,
@@ -3067,6 +3069,16 @@ pub async fn clear_unread_local(tid: &str) {
     core().mark_thread_read(tid);
 }
 
+/// Chỉ xoá số chưa đọc cục bộ khi `msg_ts` đạt mốc tin mới nhất trong SQLite,
+/// tránh replay tin cũ của chính mình xoá nhầm unread của các tin mới hơn.
+pub async fn clear_unread_local_if_latest(tid: &str, msg_ts: i64) {
+    let tid = tid.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        core().db.mark_thread_read_if_latest(&tid, msg_ts);
+    })
+    .await;
+}
+
 pub async fn typing(tid: &str) {
     if crate::system::window_state::settings().hide_typing {
         return;
@@ -4956,7 +4968,11 @@ pub fn load_recent_searches() -> Vec<String> {
     out
 }
 
+static RECENT_SEARCHES_SAVE_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Lưu bền vững danh sách "Tìm gần đây" (tối đa 10 mục) vào SQLite `settings` trên luồng nền.
+/// Dùng sequence guard đơn điệu để các thao tác xoá/cập nhật liên tiếp không ghi đè ngược thứ tự.
 pub fn save_recent_searches(ids: &[String]) {
     let trimmed: Vec<String> = ids
         .iter()
@@ -4967,9 +4983,14 @@ pub fn save_recent_searches(ids: &[String]) {
     let Ok(json) = serde_json::to_string(&trimmed) else {
         return;
     };
+    let seq = RECENT_SEARCHES_SAVE_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .wrapping_add(1);
     let expected_gen = current_session_gen();
     crate::app::tokio_rt().spawn_blocking(move || {
-        if current_session_gen() != expected_gen {
+        if current_session_gen() != expected_gen
+            || RECENT_SEARCHES_SAVE_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq
+        {
             return;
         }
         core().db.set_setting("recent_searches", &json);
