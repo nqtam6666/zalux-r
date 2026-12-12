@@ -501,6 +501,20 @@ fn is_four_digit_pin(q: &str) -> bool {
     q.len() == 4 && q.chars().all(|c| c.is_ascii_digit())
 }
 
+/// Kiểm tra xem chuỗi tìm kiếm đã đủ độ dài số điện thoại chuẩn để tự động tra cứu ngay không cần bấm
+/// (chuẩn Zalo: số VN 10 chữ số bắt đầu bằng `0`, hoặc `84`/`+84` + 9 chữ số = 11 số, hoặc số quốc tế 10–11 số).
+fn is_auto_phone_query(q: &str) -> Option<String> {
+    let digits = looks_like_phone_query(q)?;
+    if (digits.starts_with('0') && digits.len() == 10)
+        || (digits.starts_with("84") && digits.len() == 11)
+        || (!digits.starts_with('0') && (10..=11).contains(&digits.len()))
+    {
+        Some(digits)
+    } else {
+        None
+    }
+}
+
 /// Kiểm tra xem chuỗi tìm kiếm có phải là số điện thoại hợp lệ (9–12 chữ số, chấp nhận khoảng trắng/`-`/`.`/`+`) hay không.
 fn looks_like_phone_query(q: &str) -> Option<String> {
     let trimmed = q.trim();
@@ -541,6 +555,7 @@ pub struct SidebarView {
     search_loading: bool,
     search_cursor: usize,
     search_quick_targets: Vec<(String, bool)>,
+    phone_lookup_seq: u64,
     phone_lookup_query: String,
     phone_lookup_loading: bool,
     phone_lookup_result: Option<api::UserProfileDetail>,
@@ -608,6 +623,7 @@ impl SidebarView {
             search_loading: false,
             search_cursor: 0,
             search_quick_targets: Vec::new(),
+            phone_lookup_seq: 0,
             phone_lookup_query: String::new(),
             phone_lookup_loading: false,
             phone_lookup_result: None,
@@ -684,10 +700,16 @@ impl SidebarView {
                 self.search_cursor = 0;
                 if looks_like_phone_query(&val).as_deref() != Some(self.phone_lookup_query.as_str())
                 {
+                    self.phone_lookup_seq = self.phone_lookup_seq.wrapping_add(1);
                     self.phone_lookup_query.clear();
                     self.phone_lookup_loading = false;
                     self.phone_lookup_result = None;
                     self.phone_lookup_error.clear();
+                }
+                if let Some(auto_digits) = is_auto_phone_query(&val) {
+                    if self.phone_lookup_query != auto_digits {
+                        self.schedule_sidebar_phone_lookup(auto_digits, cx);
+                    }
                 }
                 let trimmed_empty = val.trim().is_empty();
                 if trimmed_empty {
@@ -979,8 +1001,31 @@ impl SidebarView {
         .detach();
     }
 
+    /// Tự động tra cứu tài khoản Zalo theo SĐT sau debounce 320ms khi người dùng nhập đủ chữ số (chuẩn Zalo).
+    fn schedule_sidebar_phone_lookup(&mut self, phone_digits: String, cx: &mut Context<Self>) {
+        self.phone_lookup_seq = self.phone_lookup_seq.wrapping_add(1);
+        let seq = self.phone_lookup_seq;
+        cx.spawn(async move |this: WeakEntity<Self>, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .timer(Duration::from_millis(320))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.phone_lookup_seq != seq {
+                    return;
+                }
+                let cur = view.search_input.read(cx).value().to_string();
+                if is_auto_phone_query(&cur).as_deref() == Some(phone_digits.as_str())
+                    && view.phone_lookup_query != phone_digits
+                {
+                    view.trigger_sidebar_phone_lookup(phone_digits, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     fn trigger_sidebar_phone_lookup(&mut self, phone_digits: String, cx: &mut Context<Self>) {
-        if phone_digits.is_empty() || self.phone_lookup_loading {
+        if phone_digits.is_empty() {
             return;
         }
         let (logged_in, sess_gen) = {
@@ -990,6 +1035,8 @@ impl SidebarView {
         if !logged_in {
             return;
         }
+        self.phone_lookup_seq = self.phone_lookup_seq.wrapping_add(1);
+        let seq = self.phone_lookup_seq;
         self.phone_lookup_query = phone_digits.clone();
         self.phone_lookup_loading = true;
         self.phone_lookup_result = None;
@@ -1004,6 +1051,7 @@ impl SidebarView {
                 let s = store.read(cx);
                 if !s.logged_in
                     || s.session_gen != sess_gen
+                    || view.phone_lookup_seq != seq
                     || view.phone_lookup_query != phone_digits
                 {
                     return;
@@ -1034,6 +1082,7 @@ impl SidebarView {
         self.search_loading = false;
         self.search_cursor = 0;
         self.search_quick_targets.clear();
+        self.phone_lookup_seq = self.phone_lookup_seq.wrapping_add(1);
         self.phone_lookup_query.clear();
         self.phone_lookup_loading = false;
         self.phone_lookup_result = None;
@@ -2667,7 +2716,7 @@ impl SidebarView {
                     let sub_lbl = if u.is_friend {
                         t(lang, "Bạn bè", "Friend")
                     } else {
-                        t(lang, "Người dùng Zalo · Bấm để xem hồ sơ", "Zalo user · Click to view profile")
+                        t(lang, "Người dùng Zalo", "Zalo user")
                     };
                     phone_sec = phone_sec.child(
                         div()
@@ -6670,5 +6719,14 @@ mod tests {
         assert_eq!(looks_like_phone_query("1234"), None);
         assert_eq!(looks_like_phone_query("09123abc78"), None);
         assert_eq!(looks_like_phone_query("Nguyễn An"), None);
+        assert_eq!(
+            is_auto_phone_query("0346849351").as_deref(),
+            Some("0346849351")
+        );
+        assert_eq!(
+            is_auto_phone_query("+84 346 849 351").as_deref(),
+            Some("84346849351")
+        );
+        assert_eq!(is_auto_phone_query("034684935"), None);
     }
 }

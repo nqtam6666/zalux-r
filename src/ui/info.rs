@@ -1615,20 +1615,67 @@ impl Render for InfoPanelView {
             .flex()
             .flex_col()
             .items_center()
-            .gap(px(8.0))
+            .gap(px(6.0))
             .child(av_box)
             .child(name_block);
 
-        if is_group && group_total > 0 {
-            identity = identity.child(
-                div()
-                    .text_size(px(11.5))
-                    .text_color(pal.muted)
-                    .child(format!(
-                        "{group_total} {}",
-                        t(lang, "thành viên", "members")
-                    )),
-            );
+        if is_group {
+            let gdesc = group.desc.trim();
+            if !gdesc.is_empty() {
+                identity = identity.child(
+                    div()
+                        .max_w_full()
+                        .px(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(pal.text2)
+                        .text_center()
+                        .child(gdesc.to_string()),
+                );
+            }
+            if group_total > 0 {
+                identity = identity.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(pal.muted)
+                        .child(format!(
+                            "{group_total} {}",
+                            t(lang, "thành viên", "members")
+                        )),
+                );
+            }
+        } else if !is_oa && !is_cloud {
+            let extra_p = ensure_person_extra(&self.store, &tid, tid == my_uid, cx);
+            let user_bio = extra_p
+                .detail
+                .as_ref()
+                .map(|d| d.status.trim().to_string())
+                .filter(|st| !st.is_empty())
+                .or_else(|| {
+                    self.store
+                        .read(cx)
+                        .friends
+                        .iter()
+                        .find(|f| f.uid == tid)
+                        .map(|f| f.status.trim().to_string())
+                        .filter(|st| {
+                            !st.is_empty()
+                                && !matches!(
+                                    st.to_ascii_lowercase().as_str(),
+                                    "online" | "offline" | "1" | "0"
+                                )
+                        })
+                });
+            if let Some(bio_txt) = user_bio {
+                identity = identity.child(
+                    div()
+                        .max_w_full()
+                        .px(px(6.0))
+                        .text_size(px(12.0))
+                        .text_color(pal.text2)
+                        .text_center()
+                        .child(bio_txt),
+                );
+            }
         }
 
         // --- Hàng 4 nút nhanh tròn 38px chuẩn Zalo: Tắt thông báo, Ghim, Ẩn trò chuyện, Tạo nhóm / Quản lý nhóm ---

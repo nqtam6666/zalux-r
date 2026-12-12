@@ -567,6 +567,120 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                 chat_actions::load_threads(store.clone(), cx);
             }
         }
+        "group-changed" => {
+            let gid = payload
+                .get("group_id")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if gid.is_empty() {
+                return;
+            }
+            let gname = payload
+                .get("name")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let gdesc = payload
+                .get("desc")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let gavt = payload
+                .get("avatar")
+                .and_then(|x| x.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let sess_gen = store.update(cx, |s, cx| {
+                let mut changed = false;
+                if let Some(th) = s.threads.iter_mut().find(|t| t.id == gid) {
+                    if !gname.is_empty() && th.name != gname {
+                        th.name = gname.clone();
+                        changed = true;
+                    }
+                    if !gavt.is_empty() && th.avatar != gavt {
+                        th.avatar = gavt.clone();
+                        changed = true;
+                    }
+                }
+                if let Some(cached) = s.group_info_cache.get_mut(&gid) {
+                    if !gname.is_empty() && cached.name != gname {
+                        cached.name = gname.clone();
+                        changed = true;
+                    }
+                    if !gdesc.is_empty() && cached.desc != gdesc {
+                        cached.desc = gdesc.clone();
+                        changed = true;
+                    }
+                    if !gavt.is_empty() && cached.avatar != gavt {
+                        cached.avatar = gavt.clone();
+                        changed = true;
+                    }
+                }
+                if s.active.as_deref() == Some(gid.as_str()) {
+                    if !gname.is_empty() && s.group_info.name != gname {
+                        s.group_info.name = gname.clone();
+                        changed = true;
+                    }
+                    if !gdesc.is_empty() && s.group_info.desc != gdesc {
+                        s.group_info.desc = gdesc.clone();
+                        changed = true;
+                    }
+                    if !gavt.is_empty() && s.group_info.avatar != gavt {
+                        s.group_info.avatar = gavt.clone();
+                        changed = true;
+                    }
+                }
+                if changed {
+                    cx.notify();
+                }
+                s.session_gen
+            });
+            // Đồng bộ nền `api::group_info` ngay (không bị chặn bởi debounce 3s của tin hệ thống)
+            // để lấy trọn vẹn tên, mô tả (`desc`), ảnh đại diện và cài đặt mới nhất từ server.
+            let store_g = store.clone();
+            let gtid = gid.clone();
+            cx.spawn(async move |cx: &mut AsyncApp| {
+                let gtid_bg = gtid.clone();
+                let Ok(mut g) = spawn_bg(async move { api::group_info(&gtid_bg).await }).await
+                else {
+                    return;
+                };
+                if g.id.is_empty() && g.members.is_empty() && g.total == 0 && g.name.is_empty() {
+                    return;
+                }
+                store_g.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    if let Some(th) = s.threads.iter_mut().find(|t| t.id == gtid) {
+                        if !g.name.trim().is_empty() {
+                            th.name = g.name.clone();
+                        }
+                        if !g.avatar.trim().is_empty() {
+                            th.avatar = g.avatar.clone();
+                        }
+                    }
+                    if g.members.is_empty() {
+                        if let Some(prev) = s.group_info_cache.get(&gtid) {
+                            if !prev.members.is_empty() {
+                                g.members = prev.members.clone();
+                            }
+                        }
+                    }
+                    s.cache_group_info(gtid.clone(), g.clone());
+                    if s.active.as_deref() == Some(gtid.as_str()) {
+                        s.set_group_info(g);
+                    }
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         "system-event" => handle_system_event(store, payload, cx),
         "keyring-warning" => {
             let reason = payload
@@ -1702,7 +1816,8 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                         .map(|t| t.group)
                         .unwrap_or(false);
                     let msg_is_group = payload
-                        .get("group")
+                        .get("is_group")
+                        .or_else(|| payload.get("group"))
                         .and_then(|x| x.as_bool())
                         .unwrap_or(false);
                     (s.session_gen, th_group || msg_is_group)

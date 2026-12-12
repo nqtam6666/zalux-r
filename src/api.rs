@@ -256,6 +256,7 @@ impl GroupSettings {
 pub struct GroupInfo {
     pub id: String,
     pub name: String,
+    pub desc: String,
     pub avatar: String,
     pub total: i64,
     pub creator_id: String,
@@ -5531,6 +5532,7 @@ pub async fn group_info(tid: &str) -> GroupInfo {
         GroupInfo {
             id: str_of(&v, "id"),
             name: str_of(&v, "name"),
+            desc: str_of(&v, "desc"),
             avatar: str_of(&v, "avatar"),
             total: num_of(&v, "total"),
             creator_id,

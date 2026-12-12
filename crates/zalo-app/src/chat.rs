@@ -7045,6 +7045,15 @@ fn normalize_group_info(raw: &Value, group_id: &str) -> Value {
         .and_then(|x| x.as_str())
         .unwrap_or("")
         .to_string();
+    let desc = info
+        .get("desc")
+        .or_else(|| info.get("gdesc"))
+        .or_else(|| info.get("description"))
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+        .unwrap_or("")
+        .to_string();
     let avatar = clean_media_url(
         info.get("avt")
             .or_else(|| info.get("avatar"))
@@ -7107,6 +7116,7 @@ fn normalize_group_info(raw: &Value, group_id: &str) -> Value {
         "id": group_id,
         "global": global,
         "name": name,
+        "desc": desc,
         "avatar": avatar,
         "total": total,
         "creator": creator,

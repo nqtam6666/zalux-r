@@ -807,6 +807,24 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
     if ws_cmd == 617 {
         core.emit("friends-changed", json!({ "source": "ws_617" }));
     }
+    // Sự kiện nhóm realtime qua WS (cmd 603: đổi tên nhóm, đổi mô tả nhóm, đổi ảnh nhóm, cài đặt nhóm).
+    if ws_cmd == 603 {
+        if let Some((gid, gname, gdesc, gavt)) = extract_group_event(data) {
+            if !gname.is_empty() || !gavt.is_empty() {
+                core.db.remember_group(&gid, &gname, &gavt, 0);
+            }
+            core.emit(
+                "group-changed",
+                json!({
+                    "group_id": gid,
+                    "name": gname,
+                    "desc": gdesc,
+                    "avatar": gavt,
+                    "source": "ws_603",
+                }),
+            );
+        }
+    }
     // Sự kiện đồng bộ Cloud / My Documents realtime qua WS (cmd 620 `CLOUD.PUSH`: add/remove/del_thread/temp).
     if ws_cmd == 620 {
         let mut cloud_tid = id_str(
@@ -856,6 +874,22 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                         "uid": uid,
                         "alias": alias,
                         "refresh": needs_refresh,
+                        "source": act_type,
+                    }),
+                );
+                continue;
+            }
+            if let Some((gid, gname, gdesc, gavt)) = extract_group_event(content) {
+                if !gname.is_empty() || !gavt.is_empty() {
+                    core.db.remember_group(&gid, &gname, &gavt, 0);
+                }
+                core.emit(
+                    "group-changed",
+                    json!({
+                        "group_id": gid,
+                        "name": gname,
+                        "desc": gdesc,
+                        "avatar": gavt,
                         "source": act_type,
                     }),
                 );
@@ -1872,6 +1906,87 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
             }
         }
     }
+}
+
+/// Nhận diện sự kiện cập nhật nhóm realtime (cmd 603 hoặc `controls[]`: đổi tên, đổi mô tả `desc`, đổi ảnh).
+/// Trả về `(group_id, name, desc, avatar)` nếu trích xuất được `group_id` hợp lệ.
+fn extract_group_event(node: &Value) -> Option<(String, String, String, String)> {
+    let act = node
+        .get("act_type")
+        .or_else(|| node.get("act"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let parsed_data = node
+        .get("data")
+        .and_then(|x| {
+            x.as_str()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                .or_else(|| Some(x.clone()))
+        })
+        .unwrap_or(Value::Null);
+    let raw_gid = {
+        let a = id_str(
+            parsed_data
+                .get("groupId")
+                .or_else(|| parsed_data.get("grid"))
+                .or_else(|| parsed_data.get("group_id")),
+        );
+        if !a.is_empty() {
+            a
+        } else {
+            id_str(
+                node.get("groupId")
+                    .or_else(|| node.get("grid"))
+                    .or_else(|| node.get("group_id")),
+            )
+        }
+    };
+    let gid = crate::chat::normalize_group_id(&raw_gid);
+    if gid.is_empty() || gid == "0" {
+        return None;
+    }
+    let has_group_meta = parsed_data.get("groupName").is_some()
+        || parsed_data.get("gname").is_some()
+        || parsed_data.get("desc").is_some()
+        || parsed_data.get("gdesc").is_some()
+        || parsed_data.get("avt").is_some()
+        || parsed_data.get("fullAvt").is_some()
+        || node.get("groupName").is_some()
+        || node.get("desc").is_some()
+        || act.contains("group");
+    if !has_group_meta {
+        return None;
+    }
+    let name = parsed_data
+        .get("groupName")
+        .or_else(|| parsed_data.get("gname"))
+        .or_else(|| parsed_data.get("name"))
+        .or_else(|| node.get("groupName"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let desc = parsed_data
+        .get("desc")
+        .or_else(|| parsed_data.get("gdesc"))
+        .or_else(|| parsed_data.get("description"))
+        .or_else(|| node.get("desc"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.eq_ignore_ascii_case("null"))
+        .unwrap_or("")
+        .to_string();
+    let avatar = parsed_data
+        .get("fullAvt")
+        .or_else(|| parsed_data.get("avt"))
+        .or_else(|| parsed_data.get("avatar"))
+        .or_else(|| node.get("avt"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    Some((gid, name, desc, avatar))
 }
 
 /// Nhận diện gói điều khiển đổi/xoá tên gợi nhớ (`alias`) từ điện thoại hoặc thiết bị khác.
@@ -3290,5 +3405,23 @@ mod tests {
             core.cached_aliases_for_session().get("777888").map(String::as_str),
             Some("Anh Nam Dev")
         );
+    }
+
+    #[test]
+    fn group_event_cmd_603_emits_realtime_group_changed_with_name_and_desc() {
+        let (core, mut rx, _dir) = core_with_events();
+        let pkt = json!({
+            "cmd": 603,
+            "subCmd": 0,
+            "data": {
+                "data": r#"{"groupId":"888999000111","groupName":"Test Đổi Tên","desc":"Nhóm trao đổi"}"#
+            }
+        });
+        dispatch_chat(&core, "me1", &pkt);
+        let (ev, payload) = rx.try_recv().expect("cmd 603 phải emit group-changed");
+        assert_eq!(ev, "group-changed");
+        assert_eq!(payload["group_id"], "888999000111");
+        assert_eq!(payload["name"], "Test Đổi Tên");
+        assert_eq!(payload["desc"], "Nhóm trao đổi");
     }
 }
