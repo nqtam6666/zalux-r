@@ -17,9 +17,12 @@ impl AppCore {
     /// `is_group_thread` không đủ; fallback heuristic cho id kiểu cũ.
     pub(crate) fn is_group(&self, thread_id: &str) -> bool {
         let clean = normalize_group_id(thread_id);
-        is_group_thread(thread_id)
-            || self.db.group_ids().contains(thread_id)
-            || self.db.group_ids().contains(&clean)
+        if is_group_thread(thread_id) {
+            return true;
+        }
+        let gids = self.db.group_ids();
+        gids.contains(thread_id)
+            || gids.contains(&clean)
             || self.db.conversation_type(&clean).as_deref() == Some("group")
     }
 
@@ -2064,9 +2067,8 @@ impl AppCore {
             .map_err(|e| e.to_string())
     }
 
-    /// Thu hồi tin đã gửi (A5 thật, shape zca). 1-1: `/api/message/undo`;
-    /// nhóm: `/api/group/undomsg` (chưa có nhóm để thử). Đã verify live thread
-    /// user (`error_code 0`); kênh OA trả `211` đúng bản chất.
+    /// Thu hồi tin đã gửi (1-1: `/api/message/undo`; nhóm: `/api/group/undomsg`).
+    /// Kênh OA trả mã `211` theo đặc tả máy chủ.
     pub async fn recall_message(
         &self,
         thread_id: &str,
@@ -2109,9 +2111,8 @@ impl AppCore {
             .map_err(|e| e.to_string())
     }
 
-    /// Xoá tin (A5 thật). Quy tắc như zca: 1-1 chỉ xoá một phía (`onlyMe=1`,
-    /// xoá hai phía trong chat riêng server không cho — dùng thu hồi);
-    /// group theo `for_me`. `uid_from` rỗng → lấy uid phiên hiện tại.
+    /// Xoá tin nhắn phía tôi (1-1 luôn dùng `onlyMe=1`; nhóm theo `for_me`).
+    /// `uid_from` rỗng thì lấy uid của phiên hiện tại.
     pub async fn delete_message(
         &self,
         thread_id: &str,
@@ -2120,7 +2121,8 @@ impl AppCore {
         uid_from: &str,
         for_me: bool,
     ) -> Result<Value, String> {
-        if thread_id.is_empty() {
+        let eff_tid = normalize_group_id(thread_id);
+        if eff_tid.is_empty() {
             return Err("thiếu tham số threadId".to_string());
         }
         if msg_id.is_empty() {
@@ -2139,31 +2141,34 @@ impl AppCore {
         } else {
             uid_from.to_string()
         };
-        let only_me = if self.is_group(thread_id) {
-            for_me
-        } else {
-            true
-        };
+        let is_grp = self.is_group(thread_id) || self.is_group(&eff_tid);
+        let only_me = if is_grp { for_me } else { true };
         let mut payload = json!({
             "cliMsgId": now_millis(),
             "msgs": [{ "cliMsgId": num_or_str(cli_msg_id), "globalMsgId": num_or_str(msg_id),
-                        "ownerId": owner, "destId": thread_id }],
+                        "ownerId": owner, "destId": eff_tid }],
             "onlyMe": if only_me { 1 } else { 0 },
         });
         let smap = self.service_map_value();
-        let (host, path) = if self.is_group(thread_id) {
-            payload["grid"] = json!(thread_id);
+        let (host, path) = if is_grp {
+            payload["grid"] = json!(eff_tid);
             let host = zalo_core::api::resolve_host(&smap, &["group"])
                 .unwrap_or_else(|| "https://tt-group-wpa.chat.zalo.me".to_string());
             (host, "/api/group/deletemsg")
         } else {
-            payload["toid"] = json!(thread_id);
+            payload["toid"] = json!(eff_tid);
             payload["imei"] = json!(imei);
             let host = zalo_core::api::resolve_host(&smap, &["chat", "chat4"])
                 .unwrap_or_else(|| "https://tt-chat4-wpa.chat.zalo.me".to_string());
             (host, "/api/message/delete")
         };
-        let res = zalo_core::api::pc_post(
+        // Đánh dấu `trashed = 1` TRƯỚC khi gửi request để nếu echo `chat.delete` từ WS về
+        // trước/song song phản hồi HTTP, bản ghi trong Thùng rác vẫn được bảo toàn không bị xoá cứng.
+        let pre_trashed = self
+            .db
+            .set_message_trashed(&eff_tid, msg_id, cli_msg_id, 0, true)
+            .unwrap_or(0);
+        let res = match zalo_core::api::pc_post(
             &ctx,
             &parts.secret,
             &host,
@@ -2172,13 +2177,21 @@ impl AppCore {
             Some(&parts.cookies),
         )
         .await
-        .map_err(|e| e.to_string())?;
-        check_zalo_ec(&res, "Xoá tin nhắn")?;
-        // Đưa bản cục bộ vào Thùng rác (`trashed = 1`) thay vì xoá cứng khỏi SQLite:
-        // tin vẫn biến mất ngay khỏi khung chat (và đã gọi API xoá phía Zalo), nhưng người dùng
-        // có thể xem lại hoặc khôi phục bản lưu cục bộ trong Thùng rác cho tới khi tự xoá vĩnh viễn.
-        let _ = self.db
-            .set_message_trashed(thread_id, msg_id, cli_msg_id, 0, true);
+        .map_err(|e| e.to_string())
+        .and_then(|v| {
+            check_zalo_ec(&v, "Xoá tin nhắn")?;
+            Ok(v)
+        }) {
+            Ok(v) => v,
+            Err(e) => {
+                if pre_trashed > 0 {
+                    let _ = self
+                        .db
+                        .set_message_trashed(&eff_tid, msg_id, cli_msg_id, 0, false);
+                }
+                return Err(e);
+            }
+        };
         Ok(res)
     }
 
@@ -3771,17 +3784,27 @@ impl AppCore {
             return;
         }
         let key = self.alias_cache_key();
-        let mut map = self.cached_aliases_for_session();
         let clean = alias.trim();
-        if clean.is_empty() {
-            map.remove(uid);
-        } else {
-            map.insert(uid.to_string(), clean.to_string());
-        }
-        if let Ok(mut g) = Self::alias_cache_slot().lock() {
-            *g = (key, map.clone());
-        }
-        if let Ok(js) = serde_json::to_string(&map) {
+        let serialized = {
+            let Ok(mut g) = Self::alias_cache_slot().lock() else {
+                return;
+            };
+            if g.0 != key {
+                let loaded: std::collections::HashMap<String, String> = self
+                    .db
+                    .setting("user_aliases")
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_default();
+                *g = (key, loaded);
+            }
+            if clean.is_empty() {
+                g.1.remove(uid);
+            } else {
+                g.1.insert(uid.to_string(), clean.to_string());
+            }
+            serde_json::to_string(&g.1).ok()
+        };
+        if let Some(js) = serialized {
             self.db.set_setting("user_aliases", &js);
         }
     }
@@ -4395,13 +4418,20 @@ impl AppCore {
             .and_then(Value::as_array)
             .map(|a| a.is_empty())
             .unwrap_or(true);
+        let desc_field_present = raw
+            .pointer("/data/desc")
+            .or_else(|| raw.pointer("/data/gdesc"))
+            .or_else(|| raw.pointer("/data/description"))
+            .or_else(|| raw.pointer(&format!("/data/gridInfoMap/{group_id}/desc")))
+            .or_else(|| raw.pointer(&format!("/data/gridInfoMap/{group_id}/gdesc")))
+            .is_some();
         let desc_empty = out
             .get("desc")
             .and_then(Value::as_str)
             .map(|s| s.trim().is_empty())
             .unwrap_or(true);
         let mut mg_raw_extra: Option<Value> = None;
-        if (mems_empty || desc_empty) && !used_getmg {
+        if (mems_empty || (desc_empty && !desc_field_present)) && !used_getmg {
             if let Ok(mg_raw) = fetch_getmg().await {
                 if has_valid_gi(&mg_raw) {
                     let mg_out = normalize_group_info(&mg_raw, &group_id);
@@ -6798,7 +6828,7 @@ fn normalize_group_info_map(raw: &Value) -> std::collections::HashMap<String, Va
     out
 }
 
-fn clean_media_url(raw: &str) -> String {
+pub(crate) fn clean_media_url(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.ends_with("/default") {
         String::new()
@@ -7280,8 +7310,8 @@ fn build_friend_thread_row(
     })
 }
 
-/// Số dạng chuỗi của Zalo (globalMsgId/cliMsgId) → giữ số khi parse được để
-/// khớp shape zca (`parseInt`), ngược lại giữ chuỗi gốc.
+/// Số dạng chuỗi của Zalo (`globalMsgId`/`cliMsgId`) → giữ dạng số nguyên khi parse được,
+/// ngược lại giữ chuỗi gốc.
 fn num_or_str(s: &str) -> Value {
     s.parse::<i64>().map(Value::from).unwrap_or_else(|_| Value::String(s.to_string()))
 }
@@ -10247,7 +10277,7 @@ mod tests {
         assert_eq!(reaction_code("/-ok"), ("/-ok", 68));
         assert_eq!(reaction_code(":-*"), (":-*", 8));
         assert_eq!(reaction_code(";xx"), (";xx", 29));
-        // num_or_str giữ số khi parse được (khớp shape zca parseInt).
+        // num_or_str giữ số nguyên khi parse được.
         assert_eq!(num_or_str("123"), json!(123));
         assert_eq!(num_or_str("m1"), json!("m1"));
     }

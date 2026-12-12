@@ -513,18 +513,28 @@ pub(crate) fn release_orphaned_sync_ids(core: &AppCore) {
     if stale.is_empty() {
         return;
     }
-    clear_persisted_sync_ids(core);
+    let mut remaining: Vec<String> = Vec::new();
     for (i, sid) in stale.into_iter().enumerate() {
-        let sid = sid.trim();
+        let sid = sid.trim().to_string();
         if sid.is_empty() {
             continue;
         }
         let body = core_sync::release_body_with_reason(
-            sid,
+            &sid,
             core_sync::RELEASE_USER_CANCEL,
             &format!("req_sync_orphan_{i}"),
         );
-        let _ = core.ws_send(core_sync::CMD_SYNC_RELEASE, 0, &body.to_string());
+        if core
+            .ws_send(core_sync::CMD_SYNC_RELEASE, 0, &body.to_string())
+            .is_err()
+        {
+            remaining.push(sid);
+        }
+    }
+    if remaining.is_empty() {
+        clear_persisted_sync_ids(core);
+    } else if let Ok(js) = serde_json::to_string(&remaining) {
+        core.db.set_setting(ACTIVE_SYNC_IDS_KEY, &js);
     }
 }
 
@@ -985,7 +995,6 @@ async fn start_with_mode(
         st.phase = "conversation".into();
         st.status = "Đang yêu cầu đồng bộ…".into();
         st.sync_id = sync_id.clone();
-        persist_active_sync_id(core, &sync_id);
         st.ik = Some(ik.clone());
         st.ek = Some(ek.clone());
         st.record = None;
@@ -1027,6 +1036,11 @@ async fn start_with_mode(
         emit(core, &st);
         (st.ussidx - 1, st.run_gen)
     };
+    {
+        let core_p = core.clone();
+        let sid_p = sync_id.clone();
+        let _ = tokio::task::spawn_blocking(move || persist_active_sync_id(&core_p, &sid_p)).await;
+    }
     slog(
         core,
         format!(
@@ -1217,13 +1231,13 @@ pub fn status(mgr: &SyncManager) -> Result<Value, String> {
 }
 
 /// Dừng ngay khi đăng xuất / xoá dữ liệu (tuyệt đối KHÔNG chạy `ANALYZE`/FTS5 trên DB sắp đóng/xoá).
-pub fn force_stop(core: &AppCore) {
+pub fn force_stop(core: &AppCore) -> bool {
     let mgr = core.sync.clone();
     mgr.signal_cancel();
     let sids = {
-        let Ok(mut st) = mgr.lock() else { return };
+        let Ok(mut st) = mgr.lock() else { return false };
         if !st.running {
-            return;
+            return false;
         }
         let sids = collect_unreleased_sids(&mut st);
         st.running = false;
@@ -1237,8 +1251,34 @@ pub fn force_stop(core: &AppCore) {
     if let Ok(mut q) = mgr.queue.lock() {
         *q = None;
     }
-    release_sids_list(core, sids, core_sync::RELEASE_USER_CANCEL, "req_sync_logout");
-    slog(core, "FORCE STOP");
+    // Gửi ngay các khung `CMD_SYNC_RELEASE` qua kênh WS không chặn (0ms), rồi đẩy phần ghi SQLite/log
+    // ra luồng nền để không bao giờ chặn luồng UI chính khi đóng ứng dụng.
+    let len = sids.len();
+    for (i, sid) in sids.into_iter().enumerate() {
+        if sid.is_empty() {
+            continue;
+        }
+        let reason = if i + 1 == len {
+            core_sync::RELEASE_USER_CANCEL
+        } else {
+            core_sync::RELEASE_OUTDATED
+        };
+        let req_id = if i + 1 == len {
+            "req_sync_logout".to_string()
+        } else {
+            format!("req_sync_logout_old_{i}")
+        };
+        let body = core_sync::release_body_with_reason(&sid, reason, &req_id);
+        let _ = core.ws_send(core_sync::CMD_SYNC_RELEASE, 0, &body.to_string());
+    }
+    let core_bg = core.clone();
+    let _ = std::thread::Builder::new()
+        .name("sync-force-stop-cleanup".into())
+        .spawn(move || {
+            clear_persisted_sync_ids(&core_bg);
+            slog(&core_bg, "FORCE STOP");
+        });
+    true
 }
 
 // ---------------------------------------------------------------------------
@@ -1306,7 +1346,7 @@ pub fn handle_ws_event(core: &AppCore, v: &Value) {
                     }
                 };
                 if !matched {
-                    if !matches!(status, 6 | 7 | 9 | 10) {
+                    if !matches!(status, 6 | 7 | 8 | 9 | 10) {
                         release_unknown_orphan_sid(core, sid);
                     }
                     continue;
@@ -2820,7 +2860,6 @@ async fn dispatch_pending_message_chunks(
                 st.total_chunks += 1;
             }
             st.sync_id = sync_id.clone();
-            persist_active_sync_id(core, &sync_id);
             st.sessions.insert(
                 sync_id.clone(),
                 MsgSession {
@@ -2858,6 +2897,12 @@ async fn dispatch_pending_message_chunks(
             };
             touch(&mut st);
             emit(core, &st);
+        }
+        {
+            let core_p = core.clone();
+            let sid_p = sync_id.clone();
+            let _ = tokio::task::spawn_blocking(move || persist_active_sync_id(&core_p, &sid_p))
+                .await;
         }
         slog(
             core,

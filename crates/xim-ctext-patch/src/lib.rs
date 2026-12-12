@@ -110,7 +110,7 @@ fn push_with_encoding(out: &mut String, enc: &'static encoding_rs::Encoding, sli
     if slice.is_empty() {
         return;
     }
-    let (decoded, _, _) = enc.decode(slice);
+    let (decoded, _) = enc.decode_without_bom_handling(slice);
     out.push_str(&decoded);
 }
 
@@ -410,5 +410,10 @@ mod tests {
         ];
         ext.extend_from_slice(seg_body);
         assert_eq!(compound_text_to_utf8(&ext).unwrap(), "đă");
+
+        // ISO-8859-2 byte sequence starting with 0xEF 0xBB 0xBF must NOT be sniffed as UTF-8 BOM.
+        let bom_like = &[0x1B, 0x2D, 0x42, 0xEF, 0xBB, 0xBF];
+        let decoded = compound_text_to_utf8(bom_like).unwrap();
+        assert_eq!(decoded.chars().count(), 3);
     }
 }

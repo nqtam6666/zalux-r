@@ -1552,7 +1552,7 @@ impl Db {
     /// rồi khôi phục FTS5 nền sau khi đồng bộ kết thúc.
     pub fn resume_fts5_after_bulk_sync(&self) {
         self.fts_backfill_paused
-            .store(false, std::sync::atomic::Ordering::Release);
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         if let Ok(conn) = self.lock() {
             let _ = conn.execute_batch("PRAGMA analysis_limit = 1000; ANALYZE; PRAGMA optimize;");
             let _ = conn.execute(
@@ -2645,14 +2645,14 @@ impl Db {
         {
             return;
         }
-        if self.fts_backfill_paused.load(Ordering::Acquire) {
+        if self.fts_backfill_paused.load(Ordering::SeqCst) {
             return;
         }
-        if self.fts_backfilling.swap(true, Ordering::AcqRel) {
+        if self.fts_backfilling.swap(true, Ordering::SeqCst) {
             return;
         }
         let db = self.clone();
-        std::thread::Builder::new()
+        if std::thread::Builder::new()
             .name("db-fts5-backfill".to_string())
             .spawn(move || {
                 let start_path = db.current_path.lock().ok().and_then(|g| g.clone());
@@ -2664,11 +2664,12 @@ impl Db {
                     let mut all_ok = true;
                     for ddl in PARTIAL_INDEX_DDLS {
                         let cur_path = db.current_path.lock().ok().and_then(|g| g.clone());
-                        if cur_path != start_path
-                            || db.current_db_gen() != start_gen
-                            || db.fts_backfill_paused.load(Ordering::Acquire)
-                        {
-                            db.fts_backfilling.store(false, Ordering::Release);
+                        let same_db = cur_path == start_path && db.current_db_gen() == start_gen;
+                        if !same_db || db.fts_backfill_paused.load(Ordering::SeqCst) {
+                            db.fts_backfilling.store(false, Ordering::SeqCst);
+                            if same_db && !db.fts_backfill_paused.load(Ordering::SeqCst) {
+                                db.backfill_fts5_background();
+                            }
                             return;
                         }
                         if let Ok(conn) = db.lock() {
@@ -2701,7 +2702,7 @@ impl Db {
                 // tối thiểu 80ms hoặc bằng thời gian chạy lô để không bao giờ ghim 100% đơn nhân / nghẽn chat,
                 // đồng thời checkpoint WAL định kỳ mỗi 8 lô để tệp `-wal` không phình lớn).
                 if db.fts_ready.load(Ordering::Acquire) {
-                    db.fts_backfilling.store(false, Ordering::Release);
+                    db.fts_backfilling.store(false, Ordering::SeqCst);
                     return;
                 }
                 let t0 = std::time::Instant::now();
@@ -2709,11 +2710,12 @@ impl Db {
                 let mut steps: u32 = 0;
                 loop {
                     let cur_path = db.current_path.lock().ok().and_then(|g| g.clone());
-                    if cur_path != start_path
-                        || db.current_db_gen() != start_gen
-                        || db.fts_backfill_paused.load(Ordering::Acquire)
-                    {
-                        db.fts_backfilling.store(false, Ordering::Release);
+                    let same_db = cur_path == start_path && db.current_db_gen() == start_gen;
+                    if !same_db || db.fts_backfill_paused.load(Ordering::SeqCst) {
+                        db.fts_backfilling.store(false, Ordering::SeqCst);
+                        if same_db && !db.fts_backfill_paused.load(Ordering::SeqCst) {
+                            db.backfill_fts5_background();
+                        }
                         return;
                     }
                     let t_step = std::time::Instant::now();
@@ -2743,9 +2745,12 @@ impl Db {
                         Err(_) => break,
                     }
                 }
-                db.fts_backfilling.store(false, Ordering::Release);
+                db.fts_backfilling.store(false, Ordering::SeqCst);
             })
-            .ok();
+            .is_err()
+        {
+            self.fts_backfilling.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Giải phóng bộ nhớ cache/tạm SQLite trên các kết nối đang rảnh (dùng `try_lock`, 0ms chờ khoá),
@@ -3673,7 +3678,7 @@ fn merge_call_content(old: &str, new: &str) -> String {
         {
             let mut st_meta = tx
                 .prepare_cached(
-                    "SELECT thread_id, COALESCE(msg_id, ''), COALESCE(cli_msg_id, ''), COALESCE(ts, 0)
+                    "SELECT thread_id, COALESCE(msg_id, ''), COALESCE(cli_msg_id, ''), COALESCE(ts, 0), COALESCE(trashed, 0)
                      FROM messages WHERE id = ?1",
                 )
                 .ok();
@@ -3686,29 +3691,42 @@ fn merge_call_content(old: &str, new: &str) -> String {
                 if id.is_empty() || id == "0" {
                     continue;
                 }
-                tombstones.push(id.to_string());
                 let matched_rowids = find_message_rowids_by_ids(&tx, id, id);
+                let mut any_preserved_trash = false;
                 for row_id in matched_rowids {
+                    let mut is_trashed = false;
                     if let Some(ref mut sm) = st_meta {
-                        if let Ok((tid, mid, cid, ts)) = sm.query_row(rusqlite::params![row_id], |r| {
-                            Ok((
-                                r.get::<_, String>(0)?,
-                                r.get::<_, String>(1)?,
-                                r.get::<_, String>(2)?,
-                                r.get::<_, i64>(3)?,
-                            ))
-                        }) {
-                            if !tid.trim().is_empty() && ts > 0 {
-                                tombstones.push(format!("ts:{}:{ts}", tid.trim()));
-                            }
-                            touched_threads.insert(tid);
-                            if !mid.trim().is_empty() && mid != "0" {
-                                tombstones.push(mid);
-                            }
-                            if !cid.trim().is_empty() && cid != "0" {
-                                tombstones.push(cid);
+                        if let Ok((tid, mid, cid, ts, trashed_flag)) =
+                            sm.query_row(rusqlite::params![row_id], |r| {
+                                Ok((
+                                    r.get::<_, String>(0)?,
+                                    r.get::<_, String>(1)?,
+                                    r.get::<_, String>(2)?,
+                                    r.get::<_, i64>(3)?,
+                                    r.get::<_, i64>(4)?,
+                                ))
+                            })
+                        {
+                            is_trashed = trashed_flag != 0;
+                            touched_threads.insert(tid.clone());
+                            if !is_trashed {
+                                if !tid.trim().is_empty() && ts > 0 {
+                                    tombstones.push(format!("ts:{}:{ts}", tid.trim()));
+                                }
+                                if !mid.trim().is_empty() && mid != "0" {
+                                    tombstones.push(mid);
+                                }
+                                if !cid.trim().is_empty() && cid != "0" {
+                                    tombstones.push(cid);
+                                }
                             }
                         }
+                    }
+                    if is_trashed {
+                        // Bản ghi đang nằm trong Thùng rác cục bộ (`trashed = 1`): giữ nguyên
+                        // để không bị echo `chat.delete` từ server Zalo xoá cứng mất bản sao.
+                        any_preserved_trash = true;
+                        continue;
                     }
                     if let Some(ref mut sd) = st_del {
                         if let Ok(n) = sd.execute(rusqlite::params![row_id]) {
@@ -3716,13 +3734,23 @@ fn merge_call_content(old: &str, new: &str) -> String {
                         }
                     }
                 }
+                if !any_preserved_trash {
+                    tombstones.push(id.to_string());
+                }
             }
         }
-        let pruned = record_deleted_tombstones_in_conn(&tx, &tombstones);
+        let pruned = if tombstones.is_empty() {
+            false
+        } else {
+            record_deleted_tombstones_in_conn(&tx, &tombstones)
+        };
         for tid in &touched_threads {
             refresh_conversation_last_in_conn(&tx, tid);
         }
-        if tx.commit().is_ok() && !tombstones.is_empty() {
+        if tx.commit().is_err() {
+            return (0, Vec::new());
+        }
+        if !tombstones.is_empty() {
             if let Ok(mut dg) = self.deleted_ids.lock() {
                 if pruned || dg.len() + tombstones.len() > MAX_DELETED_TOMBSTONES {
                     *dg = load_deleted_ids_from_conn(&conn);
@@ -5372,6 +5400,20 @@ fn merge_call_content(old: &str, new: &str) -> String {
                     rusqlite::params![id, total],
                 );
             }
+        }
+    }
+
+    /// Cập nhật chính xác sĩ số thành viên nhóm (cho phép giảm khi xoá/rời thành viên).
+    pub fn set_group_member_count(&self, id: &str, total: i64) {
+        let id = id.trim();
+        if id.is_empty() || id == "0" || total <= 0 {
+            return;
+        }
+        if let Ok(conn) = self.lock() {
+            let _ = conn.execute(
+                "UPDATE conversations SET member_count = ?2 WHERE id = ?1",
+                rusqlite::params![id, total],
+            );
         }
     }
 
@@ -11854,5 +11896,50 @@ mod tests {
         let (removed, touched) = db.delete_messages_by_ids_with_threads(&["gm1".to_string()]);
         assert_eq!(removed, 1);
         assert_eq!(touched, vec!["777888999".to_string()]);
+    }
+
+    #[test]
+    fn delete_messages_by_ids_preserves_trashed_copy_on_server_echo() {
+        let dir = TempDir::new("preserve_trashed_on_echo");
+        let db = Db::open(&dir.0).expect("open");
+        db.cache_message(
+            "t_trash",
+            "me",
+            "Me",
+            "tin cần giữ trong thùng rác",
+            2000,
+            Some("m_keep"),
+            Some("c_keep"),
+            "webchat",
+            "",
+        );
+        // Người dùng bấm "Xoá chỉ ở phía tôi" -> đánh dấu `trashed = 1` trước khi gọi server.
+        let marked = db
+            .set_message_trashed("t_trash", "m_keep", "c_keep", 0, true)
+            .expect("set_message_trashed");
+        assert_eq!(marked, 1);
+        assert!(db.history("t_trash", None, None, 50).expect("history").is_empty());
+
+        // Server Zalo đẩy echo `chat.delete` -> `delete_messages_by_ids_with_threads`
+        // PHẢI bảo toàn bản sao `trashed = 1` thay vì xoá cứng khỏi SQLite.
+        let (removed, touched) = db.delete_messages_by_ids_with_threads(&["m_keep".to_string()]);
+        assert_eq!(removed, 0);
+        assert_eq!(touched, vec!["t_trash".to_string()]);
+        let trash_items = db.list_hidden_or_trashed_messages(50);
+        assert!(
+            trash_items
+                .iter()
+                .any(|x| x["msg_id"] == "m_keep" && x["trashed"] == true),
+            "bản sao Thùng rác phải còn nguyên sau echo chat.delete"
+        );
+
+        // Khôi phục từ Thùng rác đưa tin nhắn trở lại hội thoại gốc.
+        let restored = db
+            .set_message_trashed("t_trash", "m_keep", "c_keep", 0, false)
+            .expect("restore");
+        assert_eq!(restored, 1);
+        let msgs = db.history("t_trash", None, None, 50).expect("history");
+        assert_eq!(msgs.len(), 1);
+        assert_eq!(msgs[0]["text"], "tin cần giữ trong thùng rác");
     }
 }
