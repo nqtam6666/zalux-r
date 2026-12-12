@@ -109,6 +109,8 @@ pub struct LightboxView {
     pan_x: f64,
     pan_y: f64,
     pan_drag: Option<(f64, f64, f64, f64)>,
+    down_on_media: bool,
+    backdrop_down_pos: Option<(f64, f64)>,
     last_slide_key: String,
     was_open: bool,
     video_player: VideoPlayer,
@@ -138,6 +140,8 @@ impl LightboxView {
                 this.pan_x = 0.0;
                 this.pan_y = 0.0;
                 this.pan_drag = None;
+                this.down_on_media = false;
+                this.backdrop_down_pos = None;
                 this.last_slide_key.clear();
                 this.cached_matched_msg_idx = None;
                 this.video_fullscreen = false;
@@ -157,6 +161,8 @@ impl LightboxView {
             pan_x: 0.0,
             pan_y: 0.0,
             pan_drag: None,
+            down_on_media: false,
+            backdrop_down_pos: None,
             last_slide_key: String::new(),
             was_open: false,
             video_player: VideoPlayer::new(),
@@ -1344,6 +1350,7 @@ impl Render for LightboxView {
                     .justify_center()
                     .child(
                         div()
+                            .id("lb-photo-box")
                             .relative()
                             .left(px(pan_x as f32))
                             .top(px(pan_y as f32))
@@ -1352,6 +1359,13 @@ impl Render for LightboxView {
                             .flex()
                             .items_center()
                             .justify_center()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, _| {
+                                    this.down_on_media = true;
+                                }),
+                            )
+                            .on_click(|_, _, cx| cx.stop_propagation())
                             .child(
                                 img(ImageSource::Render(arc_img))
                                     .w(px(fit_w))
@@ -1481,10 +1495,19 @@ impl Render for LightboxView {
                 MouseButton::Left,
                 cx.listener(move |this, ev: &MouseDownEvent, _window, cx| {
                     cx.stop_propagation();
+                    let on_media = std::mem::take(&mut this.down_on_media);
+                    let mx = f32::from(ev.position.x) as f64;
+                    let my = f32::from(ev.position.y) as f64;
+                    this.backdrop_down_pos = if !on_media && this.zoom <= 1.01 {
+                        Some((mx, my))
+                    } else {
+                        None
+                    };
                     if is_video {
                         return;
                     }
                     if ev.click_count >= 2 {
+                        this.backdrop_down_pos = None;
                         if this.zoom > 1.05 {
                             this.reset_zoom(cx);
                         } else {
@@ -1494,8 +1517,6 @@ impl Render for LightboxView {
                         return;
                     }
                     if this.zoom > 1.01 {
-                        let mx = f32::from(ev.position.x) as f64;
-                        let my = f32::from(ev.position.y) as f64;
                         this.pan_drag = Some((mx, my, this.pan_x, this.pan_y));
                     }
                 }),
@@ -1534,7 +1555,27 @@ impl Render for LightboxView {
                     }
                 }),
             )
-            .on_click(|_, _, cx| cx.stop_propagation())
+            .on_click(cx.listener(|this, ev: &gpui::ClickEvent, window, cx| {
+                cx.stop_propagation();
+                let down_pos = this.backdrop_down_pos.take();
+                let is_clean_backdrop_click = down_pos.is_some_and(|(x0, y0)| {
+                    let x1 = f32::from(ev.position().x) as f64;
+                    let y1 = f32::from(ev.position().y) as f64;
+                    (x1 - x0).abs() <= 6.0 && (y1 - y0).abs() <= 6.0
+                });
+                if !is_clean_backdrop_click {
+                    return;
+                }
+                if this.video_fullscreen {
+                    this.video_fullscreen = false;
+                    if window.is_fullscreen() {
+                        window.toggle_fullscreen();
+                    }
+                    cx.notify();
+                } else if this.zoom <= 1.01 {
+                    this.close(cx);
+                }
+            }))
             .child(stage_inner);
 
         // --- Mũi tên Prev / Next hai bên ---

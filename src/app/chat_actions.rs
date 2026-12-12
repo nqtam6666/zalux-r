@@ -502,12 +502,101 @@ pub fn load_notifications_now(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
-/// Mở khung chat với 1 thread/uid (từ Danh bạ, Hồ sơ bạn bè, hoặc sau khi tạo nhóm).
+/// Tạo bản ghi hội thoại tạm thời trong `s.threads` khi mở chat 1-1 với người chưa từng nhắn tin
+/// (ví dụ thành viên lạ trong nhóm) để tiêu đề/avatar hiển thị đúng ngay và không bị mất khi
+/// `load_threads_async` làm mới danh sách từ server.
+fn ensure_direct_thread_placeholder(s: &mut AppStore, tid: &str) {
+    if tid.is_empty() || s.threads.iter().any(|t| t.id == tid) {
+        return;
+    }
+    let mut name = String::new();
+    let mut avatar = String::new();
+    let is_friend = s.friends.iter().any(|f| f.uid == tid);
+
+    if let Some(pc) = s.person_card.as_ref().filter(|p| p.uid == tid) {
+        name = pc.name.clone();
+        avatar = pc.avatar.clone();
+    }
+    if name.trim().is_empty() || avatar.trim().is_empty() {
+        if let Some(f) = s.friends.iter().find(|f| f.uid == tid) {
+            if name.trim().is_empty() {
+                name = if !f.name.trim().is_empty() {
+                    f.name.clone()
+                } else {
+                    f.zalo_name.clone()
+                };
+            }
+            if avatar.trim().is_empty() {
+                avatar = f.avatar.clone();
+            }
+        }
+    }
+    if name.trim().is_empty() || avatar.trim().is_empty() {
+        let member = s
+            .group_info
+            .members
+            .iter()
+            .find(|m| m.uid == tid)
+            .or_else(|| {
+                s.group_info_cache
+                    .values()
+                    .flat_map(|gi| gi.members.iter())
+                    .find(|m| m.uid == tid)
+            });
+        if let Some(m) = member {
+            if name.trim().is_empty() {
+                name = m.name.clone();
+            }
+            if avatar.trim().is_empty() {
+                avatar = m.avatar.clone();
+            }
+        }
+    }
+    if name.trim().is_empty() {
+        name = tid.to_string();
+    }
+
+    s.threads.push(api::Thread {
+        id: tid.to_string(),
+        name,
+        avatar,
+        is_friend,
+        derived: true,
+        ..Default::default()
+    });
+}
+
+/// Đối chiếu hội thoại đang mở (`active`) sau khi `api::threads()` trả danh sách mới.
+/// Trả về `true` nếu cần xoá `s.active` (chỉ khi một nhóm thật đã biến mất khỏi danh sách).
+/// Hội thoại 1-1 mới mở (vd nhắn tin cho người lạ từ nhóm) chưa có trên server được giữ nguyên
+/// để không đá người dùng về màn hình "Chọn một hội thoại" giữa lúc đang gõ.
+fn reconcile_active_after_threads_refresh(
+    active: Option<&str>,
+    prev_by_id: &HashMap<String, api::Thread>,
+    list: &mut Vec<api::Thread>,
+) -> bool {
+    let Some(aid) = active else {
+        return false;
+    };
+    if list.iter().any(|t| t.id == aid) {
+        return false;
+    }
+    if let Some(prev) = prev_by_id.get(aid) {
+        if prev.group && !prev.derived {
+            return true;
+        }
+        list.push(prev.clone());
+    }
+    false
+}
+
+/// Mở khung chat với 1 thread/uid (từ Danh bạ, Hồ sơ bạn bè, thành viên nhóm, hoặc sau khi tạo nhóm).
 pub fn open_direct_chat(store: Entity<AppStore>, tid: String, cx: &mut App) {
     if tid.is_empty() {
         return;
     }
     store.update(cx, |s, cx| {
+        ensure_direct_thread_placeholder(s, &tid);
         s.rail_tab = 0;
         s.person_card = None;
         cx.notify();
@@ -674,6 +763,9 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                         if t.avatar.trim().is_empty() && !prev.avatar.trim().is_empty() {
                             t.avatar = prev.avatar.clone();
                         }
+                        if prev.has_my_msg {
+                            t.has_my_msg = true;
+                        }
 
                         // Bảo vệ đơn điệu: nếu WS live vừa đẩy tin mới hơn bản chụp HTTP (`prev.last_ts > t.last_ts`),
                         // tuyệt đối không ghi đè lùi `last_ts`, `last`, `last_mine`, `last_sender`, `last_reaction` và `unread`!
@@ -719,10 +811,11 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                     api::sort_threads(&mut list);
                 }
 
-                let active_exists = active
-                    .as_ref()
-                    .map(|a| list.iter().any(|t| &t.id == a))
-                    .unwrap_or(false);
+                let should_clear_active = reconcile_active_after_threads_refresh(
+                    active.as_deref(),
+                    &prev_by_id,
+                    &mut list,
+                );
                 let reload_active = active.as_ref().and_then(|aid| {
                     let t = list.iter().find(|t| &t.id == aid)?;
                     let prev_ts = prev_by_id.get(aid).map(|p| p.last_ts).unwrap_or(0);
@@ -765,12 +858,12 @@ pub async fn load_threads_async(store: Entity<AppStore>, cx: &mut AsyncApp) {
                 store.update(cx, |s, cx| {
                     let changed = s.threads != list
                         || s.conv_labels != labels
-                        || (active.is_some() && !active_exists);
+                        || should_clear_active;
                     s.loading_threads = false;
                     if changed {
                         s.conv_labels = labels;
                         s.threads = list;
-                        if active.is_some() && !active_exists {
+                        if should_clear_active {
                             s.active = None;
                         }
                         s.sync_unread_badge();
@@ -957,7 +1050,6 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         s.msg_menu = None;
         s.menu_more = false;
         s.react_for = None;
-        s.reply_to = None;
         s.pinned_index = 0;
         s.pinned.clear();
         s.media = api::media_cached(&tid).unwrap_or_default();
@@ -1025,7 +1117,12 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
             .unwrap_or((false, false));
 
         let show_info = s.show_info;
+        // Lưu nháp riêng của hội thoại cũ (nếu đang nhập/dán ảnh dở) và nạp nháp riêng của hội thoại mới
+        // (hoặc làm mới hoàn toàn nếu hội thoại mới chưa có nháp).
+        s.switch_composer_draft(&tid, now_ms());
+        let next_draft = s.draft.clone();
         s.active = Some(tid.clone());
+        cx.emit(AppEvent::ComposerSetDraft(next_draft));
         cx.emit(AppEvent::FocusComposer);
         cx.notify();
         (
@@ -2077,6 +2174,9 @@ pub fn typing_ping(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn send_text_now(store: Entity<AppStore>, cx: &mut App) {
+    if store.read(cx).is_active_group_send_locked() {
+        return;
+    }
     let (pending, draft, rich_styles) = {
         let s = store.read(cx);
         (
@@ -2087,9 +2187,7 @@ pub fn send_text_now(store: Entity<AppStore>, cx: &mut App) {
     };
     if !pending.is_empty() {
         store.update(cx, |s, cx| {
-            s.pending_attachments.clear();
-            s.draft.clear();
-            s.rich_styles_json = None;
+            s.clear_active_draft();
             cx.emit(AppEvent::ComposerSetDraft(String::new()));
             cx.notify();
         });
@@ -2104,7 +2202,7 @@ pub fn send_text_now(store: Entity<AppStore>, cx: &mut App) {
 
 /// Đưa danh sách ảnh/tệp vào thanh preview phía trên ô soạn tin (tối đa 10 mục).
 pub fn queue_pending_files(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App) {
-    if paths.is_empty() {
+    if paths.is_empty() || store.read(cx).is_active_group_send_locked() {
         return;
     }
     store.update(cx, |s, cx| {
@@ -2139,6 +2237,7 @@ pub fn queue_pending_files(store: Entity<AppStore>, paths: Vec<String>, cx: &mut
             added += 1;
         }
         if added > 0 {
+            s.sync_active_draft(now_ms());
             cx.emit(AppEvent::FocusComposer);
             cx.notify();
         }
@@ -2150,6 +2249,7 @@ pub fn remove_pending_attachment(store: Entity<AppStore>, path: &str, cx: &mut A
         let before = s.pending_attachments.len();
         s.pending_attachments.retain(|x| x.path != path);
         if s.pending_attachments.len() != before {
+            s.sync_active_draft(now_ms());
             cx.notify();
         }
     });
@@ -2159,6 +2259,7 @@ pub fn clear_pending_attachments(store: Entity<AppStore>, cx: &mut App) {
     store.update(cx, |s, cx| {
         if !s.pending_attachments.is_empty() {
             s.pending_attachments.clear();
+            s.sync_active_draft(now_ms());
             cx.notify();
         }
     });
@@ -2271,6 +2372,9 @@ pub fn send_text_payload(
     }
 
     let prepared = store.update(cx, |s, cx| {
+        if s.is_active_group_send_locked() {
+            return None;
+        }
         let tid = s.active.clone()?;
         let (compiled_text, rich_styles) = if let Some(st) =
             explicit_styles.filter(|v| v.as_array().is_some_and(|a| !a.is_empty()))
@@ -2302,6 +2406,7 @@ pub fn send_text_payload(
         s.draft.clear();
         s.composer_fmt.clear_content();
         s.rich_styles_json = None;
+        s.sync_active_draft(now_ms());
         s.sticker_open = false;
         cx.emit(AppEvent::ComposerSetDraft(String::new()));
 
@@ -2524,6 +2629,9 @@ pub fn send_text_payload(
 }
 
 pub fn pick_file(store: Entity<AppStore>, cx: &mut App) {
+    if store.read(cx).is_active_group_send_locked() {
+        return;
+    }
     let lang = store.read(cx).lang();
     let title = i18n::t(
         lang,
@@ -2544,6 +2652,9 @@ pub fn pick_file(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn pick_image(store: Entity<AppStore>, cx: &mut App) {
+    if store.read(cx).is_active_group_send_locked() {
+        return;
+    }
     let lang = store.read(cx).lang();
     let title = i18n::t(
         lang,
@@ -2570,9 +2681,16 @@ pub fn send_quick_like(store: Entity<AppStore>, cx: &mut App) {
 
 /// Đọc ảnh hoặc danh sách tệp từ clipboard và đưa vào thanh đính kèm preview.
 pub fn paste_clipboard_media(store: Entity<AppStore>, explicit: bool, cx: &mut App) {
-    if store.read(cx).active.is_none() {
-        return;
-    }
+    let target_tid = {
+        let s = store.read(cx);
+        if s.is_active_group_send_locked() {
+            return;
+        }
+        let Some(tid) = s.active.clone() else {
+            return;
+        };
+        tid
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move {
             tokio::task::spawn_blocking(read_clipboard_media)
@@ -2585,7 +2703,11 @@ pub fn paste_clipboard_media(store: Entity<AppStore>, explicit: bool, cx: &mut A
         .flatten();
         match res {
             Some(paths) if !paths.is_empty() => {
-                cx.update(|cx| queue_pending_files(store, paths, cx));
+                cx.update(|cx| {
+                    if store.read(cx).active.as_deref() == Some(target_tid.as_str()) {
+                        queue_pending_files(store, paths, cx);
+                    }
+                });
             }
             _ => {
                 if explicit {
@@ -2607,7 +2729,7 @@ pub fn paste_clipboard_media(store: Entity<AppStore>, explicit: bool, cx: &mut A
 pub fn send_files_now(store: Entity<AppStore>, paths: Vec<String>, cx: &mut App) {
     let (sess_gen, tid_opt) = {
         let s = store.read(cx);
-        if !s.logged_in {
+        if !s.logged_in || s.is_active_group_send_locked() {
             return;
         }
         (s.session_gen, s.active.clone())
@@ -5310,6 +5432,9 @@ pub fn copy_text(store: Entity<AppStore>, text: String, cx: &mut App) {
 
 pub fn reply_to_msg(store: Entity<AppStore>, idx: usize, cx: &mut App) {
     store.update(cx, |s, cx| {
+        if s.is_active_group_send_locked() {
+            return;
+        }
         let Some(m) = msg_at(s, idx) else { return };
         if m.text.trim().is_empty() && m.attachment.is_none() && m.sticker.is_none() {
             return;
@@ -6152,5 +6277,78 @@ mod mention_tests {
         assert_eq!(arr[1]["uid"], "222");
         assert_eq!(arr[1]["type"], 0);
         assert_eq!(arr[1]["len"], "@Nguyễn Toàn".encode_utf16().count());
+    }
+
+    #[test]
+    fn keeps_active_stranger_dm_placeholder_when_threads_refresh() {
+        use super::reconcile_active_after_threads_refresh;
+        use crate::api::Thread;
+        use std::collections::HashMap;
+
+        let stranger = Thread {
+            id: "stranger_99".into(),
+            name: "Nguyễn Văn A".into(),
+            avatar: "https://example.com/a.jpg".into(),
+            derived: true,
+            ..Default::default()
+        };
+        let mut prev_by_id = HashMap::new();
+        prev_by_id.insert(stranger.id.clone(), stranger.clone());
+
+        let mut refreshed = vec![Thread {
+            id: "grp_1".into(),
+            name: "Nhóm".into(),
+            group: true,
+            ..Default::default()
+        }];
+
+        let clear = reconcile_active_after_threads_refresh(
+            Some("stranger_99"),
+            &prev_by_id,
+            &mut refreshed,
+        );
+        assert!(!clear);
+        assert!(refreshed.iter().any(|t| t.id == "stranger_99" && t.name == "Nguyễn Văn A"));
+    }
+
+    #[test]
+    fn keeps_brand_new_active_dm_absent_from_prev_and_refreshed() {
+        use super::reconcile_active_after_threads_refresh;
+        use std::collections::HashMap;
+
+        let prev_by_id = HashMap::new();
+        let mut refreshed = Vec::new();
+        let clear = reconcile_active_after_threads_refresh(
+            Some("new_uid_1"),
+            &prev_by_id,
+            &mut refreshed,
+        );
+        assert!(!clear);
+    }
+
+    #[test]
+    fn clears_active_when_existing_group_disappears() {
+        use super::reconcile_active_after_threads_refresh;
+        use crate::api::Thread;
+        use std::collections::HashMap;
+
+        let grp = Thread {
+            id: "grp_gone".into(),
+            name: "Nhóm cũ".into(),
+            group: true,
+            derived: false,
+            ..Default::default()
+        };
+        let mut prev_by_id = HashMap::new();
+        prev_by_id.insert(grp.id.clone(), grp);
+
+        let mut refreshed = Vec::new();
+        let clear = reconcile_active_after_threads_refresh(
+            Some("grp_gone"),
+            &prev_by_id,
+            &mut refreshed,
+        );
+        assert!(clear);
+        assert!(refreshed.is_empty());
     }
 }

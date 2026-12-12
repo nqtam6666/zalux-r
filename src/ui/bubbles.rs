@@ -110,10 +110,54 @@ pub struct QuoteInfo {
     pub owner: String,
     pub owner_id: String,
     pub msg: String,
+    pub thumb: String,
     pub msg_id: String,
     pub cli_id: String,
     pub cli_msg_type: i64,
     pub ts: i64,
+}
+
+fn is_zalo_internal_media_url(s: &str) -> bool {
+    let u = s.trim();
+    if !(u.starts_with("https://") || u.starts_with("http://")) || u.contains(char::is_whitespace) {
+        return false;
+    }
+    let low = u.to_ascii_lowercase();
+    let after = low
+        .strip_prefix("https://")
+        .or_else(|| low.strip_prefix("http://"))
+        .unwrap_or(&low);
+    let host = after.split('/').next().unwrap_or("");
+    host.starts_with("photo-stal")
+        || host.starts_with("f-stal")
+        || host.starts_with("file-stal")
+        || host.starts_with("video-stal")
+        || host.starts_with("zgif")
+        || host.ends_with(".dlfl.vn")
+        || host == "dlfl.vn"
+        || ((host.ends_with(".zdn.vn") || host.ends_with(".zadn.vn"))
+            && (low.contains("/photo")
+                || low.contains("/gr/")
+                || low.ends_with(".jpg")
+                || low.ends_with(".jpeg")
+                || low.ends_with(".png")
+                || low.ends_with(".webp")
+                || low.ends_with(".gif")
+                || low.ends_with(".jxl")
+                || low.ends_with(".mp4")))
+}
+
+fn fallback_label_for_zalo_media_url(u: &str) -> &'static str {
+    let low = u.to_ascii_lowercase();
+    if low.contains("file-stal") || low.contains("dlfl.vn") {
+        tr("[Tệp]", "[File]")
+    } else if low.contains("video-stal") || low.ends_with(".mp4") {
+        "[Video]"
+    } else if low.contains("zgif") || low.ends_with(".gif") {
+        "[GIF]"
+    } else {
+        tr("[Hình ảnh]", "[Photo]")
+    }
 }
 
 fn quote_fallback_label(cli_msg_type: i64) -> &'static str {
@@ -171,26 +215,61 @@ pub fn parse_quote(content: &Value) -> Option<QuoteInfo> {
         .and_then(|v| v.as_i64().or_else(|| v.as_str()?.trim().parse().ok()))
         .unwrap_or(0);
     let mut msg = text(&["msg", "text", "message", "content", "partialQuote"]);
+    let mut thumb = text(&["thumb"]);
     if msg.is_empty() {
         msg = text(&["title", "description"]);
     }
-    if msg.is_empty() {
-        if let Some(att_str) = obj
-            .get("attach")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            if let Ok(att_v) = serde_json::from_str::<Value>(att_str.trim()) {
+    if let Some(att_str) = obj
+        .get("attach")
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        if let Ok(att_v) = serde_json::from_str::<Value>(att_str.trim()) {
+            let is_safe_media_thumb = |u: &str| -> bool {
+                let low = u.to_ascii_lowercase();
+                is_zalo_internal_media_url(u)
+                    && !low.contains("dlfl.vn")
+                    && !low.contains("file-stal")
+                    && !low.ends_with(".mp4")
+            };
+            if thumb.is_empty() {
+                thumb = att_v
+                    .get("thumb")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|u| is_safe_media_thumb(u))
+                    .or_else(|| {
+                        att_v
+                            .get("href")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|u| is_safe_media_thumb(u))
+                    })
+                    .unwrap_or("")
+                    .to_string();
+            }
+            if msg.is_empty() {
                 msg = att_v
                     .get("title")
                     .or_else(|| att_v.get("description"))
-                    .or_else(|| att_v.get("href"))
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .trim()
                     .to_string();
             }
         }
+    }
+    if is_zalo_internal_media_url(&msg) {
+        let raw_u = msg.clone();
+        if thumb.is_empty() && !raw_u.to_ascii_lowercase().contains("dlfl.vn") && !raw_u.to_ascii_lowercase().contains("file-stal") && !raw_u.to_ascii_lowercase().ends_with(".mp4") {
+            thumb = raw_u.clone();
+        }
+        let fb = quote_fallback_label(cli_msg_type);
+        msg = if !fb.is_empty() {
+            fb.to_string()
+        } else {
+            fallback_label_for_zalo_media_url(&raw_u).to_string()
+        };
     }
     if msg.is_empty() {
         let fb = quote_fallback_label(cli_msg_type);
@@ -207,13 +286,14 @@ pub fn parse_quote(content: &Value) -> Option<QuoteInfo> {
         Some(Value::String(s)) => s.trim().parse::<i64>().unwrap_or(0),
         _ => 0,
     };
-    if owner.is_empty() && msg.is_empty() && ts == 0 && msg_id.is_empty() && cli_id.is_empty() {
+    if owner.is_empty() && msg.is_empty() && ts == 0 && msg_id.is_empty() && cli_id.is_empty() && thumb.is_empty() {
         return None;
     }
     Some(QuoteInfo {
         owner,
         owner_id,
         msg,
+        thumb,
         msg_id,
         cli_id,
         cli_msg_type,
@@ -226,10 +306,23 @@ pub fn parse_quote(content: &Value) -> Option<QuoteInfo> {
 pub fn quote_of(m: &api::Message) -> Option<QuoteInfo> {
     if let Some(ref qm) = m.quote {
         let mut msg = qm.msg.trim().to_string();
+        let mut thumb = qm.thumb.trim().to_string();
         if (!qm.media_type.trim().is_empty() || msg.contains("qrCodeUrl"))
             && api::looks_like_raw_json(&msg)
         {
             msg.clear();
+        }
+        let mut media_url_fallback: Option<String> = None;
+        if is_zalo_internal_media_url(&msg) {
+            let raw_u = std::mem::take(&mut msg);
+            if thumb.is_empty()
+                && !raw_u.to_ascii_lowercase().contains("dlfl.vn")
+                && !raw_u.to_ascii_lowercase().contains("file-stal")
+                && !raw_u.to_ascii_lowercase().ends_with(".mp4")
+            {
+                thumb = raw_u.clone();
+            }
+            media_url_fallback = Some(raw_u);
         }
         let cli_msg_type = qm.media_type.trim().parse::<i64>().unwrap_or(0);
         if msg.is_empty() {
@@ -247,6 +340,8 @@ pub fn quote_of(m: &api::Message) -> Option<QuoteInfo> {
             };
             if !fb.is_empty() {
                 msg = fb.to_string();
+            } else if let Some(ref raw_u) = media_url_fallback {
+                msg = fallback_label_for_zalo_media_url(raw_u).to_string();
             }
         }
         if !qm.owner.is_empty()
@@ -255,12 +350,13 @@ pub fn quote_of(m: &api::Message) -> Option<QuoteInfo> {
             || qm.ts != 0
             || !qm.msg_id.is_empty()
             || !qm.cli_id.is_empty()
-            || !qm.thumb.is_empty()
+            || !thumb.is_empty()
         {
             return Some(QuoteInfo {
                 owner: qm.owner.clone(),
                 owner_id: qm.owner_id.clone(),
                 msg,
+                thumb,
                 msg_id: qm.msg_id.clone(),
                 cli_id: qm.cli_id.clone(),
                 cli_msg_type,
@@ -1008,6 +1104,100 @@ pub fn recalled_orig_text(m: &api::Message) -> Option<String> {
         "share.file" | "chat.file" => Some(tr("[Tệp đính kèm đã thu hồi]", "[Recalled attachment]").to_string()),
         _ => None,
     }
+}
+
+/// Trích ảnh/video gốc `(media_url, thumb_url, is_video)` từ `orig_content` của tin nhắn đã thu hồi
+/// để hiển thị trực tiếp ảnh gốc (và bấm phóng to Lightbox) khi người dùng bấm "Xem gốc".
+pub fn recalled_orig_media(m: &api::Message) -> Option<(String, String, bool)> {
+    if let Some(att) = m.attachment.as_ref() {
+        if matches!(att.kind.as_str(), "image" | "gif" | "video") {
+            let url = att.url.trim();
+            let thumb = att.thumb.trim();
+            let best_url = if !url.is_empty() { url } else { thumb };
+            let best_thumb = if !thumb.is_empty() { thumb } else { url };
+            if !best_url.is_empty() {
+                return Some((
+                    best_url.to_string(),
+                    best_thumb.to_string(),
+                    att.kind == "video",
+                ));
+            }
+        }
+    }
+    if m.raw.trim().is_empty() {
+        return None;
+    }
+    let v: Value = serde_json::from_str(&m.raw).ok()?;
+    let orig_type = v
+        .get("orig_type")
+        .and_then(|x| x.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    if !orig_type.is_empty()
+        && !matches!(orig_type, "chat.photo" | "chat.gif" | "chat.video.msg")
+    {
+        return None;
+    }
+    let extract = |cv: &Value| -> Option<(String, String, bool)> {
+        let href = cv.get("href").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
+        let thumb = cv.get("thumb").and_then(|x| x.as_str()).map(str::trim).unwrap_or("");
+        if href.is_empty() && thumb.is_empty() {
+            return None;
+        }
+        let low_href = href.to_ascii_lowercase();
+        if low_href.contains("dlfl.vn") || low_href.contains("file-stal") {
+            return None;
+        }
+        let href_is_zalo_media = !href.is_empty() && is_zalo_internal_media_url(href);
+        let thumb_is_zalo_media = !thumb.is_empty() && is_zalo_internal_media_url(thumb);
+        let is_video = orig_type == "chat.video.msg"
+            || (orig_type.is_empty()
+                && href_is_zalo_media
+                && (low_href.contains(".mp4") || low_href.contains("video-stal")));
+        let is_photo = matches!(orig_type, "chat.photo" | "chat.gif")
+            || (orig_type.is_empty() && !is_video && (href_is_zalo_media || thumb_is_zalo_media));
+        if !is_video && !is_photo {
+            return None;
+        }
+        let hd = cv
+            .get("params")
+            .and_then(|p| p.as_str())
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|pv| {
+                ["hd", "hdUrl", "oriUrl", "rawUrl"]
+                    .iter()
+                    .find_map(|k| {
+                        pv.get(*k)
+                            .and_then(|x| x.as_str())
+                            .map(str::trim)
+                            .filter(|u| !u.is_empty())
+                            .map(str::to_string)
+                    })
+            })
+            .unwrap_or_default();
+        let media_url = if !is_video && !hd.is_empty() {
+            hd
+        } else if !href.is_empty() {
+            href.to_string()
+        } else {
+            thumb.to_string()
+        };
+        let media_thumb = if !thumb.is_empty() {
+            thumb.to_string()
+        } else {
+            media_url.clone()
+        };
+        Some((media_url, media_thumb, is_video))
+    };
+
+    if let Some(orig_content) = v.get("orig_content").and_then(|x| x.as_str()) {
+        if let Ok(ocv) = serde_json::from_str::<Value>(orig_content) {
+            if let Some(hit) = extract(&ocv) {
+                return Some(hit);
+            }
+        }
+    }
+    extract(&v)
 }
 
 /// Phân tích thẻ nhắc hẹn (`chat.ecard` / `chat.webcontent` template 11366/10709).
@@ -2431,9 +2621,43 @@ fn render_quote_block(
     let q_msg_id = q.msg_id;
     let q_cli_id = q.cli_id;
     let q_msg = q.msg;
+    let q_thumb = q.thumb;
     let q_ts = q.ts;
 
-    div()
+    let text_col = div()
+        .flex_1()
+        .min_w(px(0.0))
+        .flex()
+        .flex_col()
+        .gap(px(1.5))
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.accent_fg)
+                .truncate()
+                .child(owner_display),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w(px(0.0))
+                .overflow_hidden()
+                .flex()
+                .items_center()
+                .child(render_inline_preview_text(
+                    store,
+                    &preview,
+                    12.0,
+                    pal.muted,
+                    FontWeight::NORMAL,
+                    cx,
+                )),
+        );
+
+    let mut box_el = div()
         .id(ElementId::Name(SharedString::from(format!("quote-{seed:x}"))))
         .w_full()
         .max_w(px(max_quote_w))
@@ -2486,35 +2710,16 @@ fn render_quote_block(
             );
         })
         .flex()
-        .flex_col()
-        .gap(px(1.5))
-        .child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .text_size(px(11.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(pal.accent_fg)
-                .truncate()
-                .child(owner_display),
-        )
-        .child(
-            div()
-                .w_full()
-                .min_w(px(0.0))
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .child(render_inline_preview_text(
-                    store,
-                    &preview,
-                    12.0,
-                    pal.muted,
-                    FontWeight::NORMAL,
-                    cx,
-                )),
-        )
-        .into_any_element()
+        .items_center()
+        .gap(px(8.0));
+
+    if !q_thumb.is_empty() {
+        box_el = box_el.child(render_async_img(
+            store, &q_thumb, 128, 0, 34.0, 34.0, 6.0, pal, cx,
+        ));
+    }
+
+    box_el.child(text_col).into_any_element()
 }
 
 // ---------------------------------------------------------------------------
@@ -2755,6 +2960,7 @@ fn render_recalled_bubble(
     cx: &mut App,
 ) -> AnyElement {
     let orig = recalled_orig_text(msg);
+    let orig_media = recalled_orig_media(msg);
     let key = if !msg.id.is_empty() {
         msg.id.clone()
     } else {
@@ -2775,7 +2981,7 @@ fn render_recalled_bubble(
         .child(icon(IconKind::Refresh, 12.5, pal.faint))
         .child(t(lang, "Tin nhắn đã được thu hồi", "Message recalled"));
 
-    if orig.is_some() {
+    if orig.is_some() || orig_media.is_some() {
         let k = key.clone();
         let st = store.clone();
         let seed = hash_u64(&key);
@@ -2810,24 +3016,102 @@ fn render_recalled_bubble(
 
     let mut wrap = div().flex().flex_col().gap(px(4.0)).child(top);
     if is_open {
+        let mut orig_box = div()
+            .p(px(7.0))
+            .rounded(px(8.0))
+            .bg(pal.surface2)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .flex_col()
+            .gap(px(6.0));
+        let mut has_body = false;
+
+        if let Some((media_url, thumb_url, is_video)) = orig_media {
+            let preview_w = (max_inner_w - 16.0).clamp(140.0, 220.0);
+            let preview_h = 156.0f32;
+            let st_lb = store.clone();
+            let u_open = media_url.clone();
+            let t_open = thumb_url.clone();
+            let seed = hash_u64(&format!("rec-media:{key}"));
+            let mut media_btn = div()
+                .id(ElementId::Name(SharedString::from(format!("rec-med-{seed:x}"))))
+                .relative()
+                .w(px(preview_w))
+                .h(px(preview_h))
+                .rounded(px(8.0))
+                .overflow_hidden()
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, _, cx| {
+                    cx.stop_propagation();
+                    let item = LightboxItem::media(u_open.clone(), t_open.clone(), is_video);
+                    chat_actions::open_media_lightbox(st_lb.clone(), item, cx);
+                })
+                .child(render_async_img(
+                    store,
+                    &thumb_url,
+                    480,
+                    0,
+                    preview_w,
+                    preview_h,
+                    8.0,
+                    pal,
+                    cx,
+                ));
+            if is_video {
+                media_btn = media_btn.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            div()
+                                .size(px(34.0))
+                                .rounded_full()
+                                .bg(hexa(0x000000, 0.56))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon(IconKind::Play, 15.0, hex(0xffffff))),
+                        ),
+                );
+            }
+            orig_box = orig_box.child(media_btn);
+            has_body = true;
+        }
+
         if let Some(orig_txt) = orig {
-            wrap = wrap.child(
-                div()
-                    .p(px(7.0))
-                    .rounded(px(8.0))
-                    .bg(pal.surface2)
-                    .border_1()
-                    .border_color(pal.border)
-                    .child(render_bubble_rich_text(
-                        store,
-                        &orig_txt,
-                        (font_px - 1.0).max(12.0),
-                        (max_inner_w - 16.0).max(140.0),
-                        pal.text2,
-                        pal,
-                        cx,
-                    )),
-            );
+            let is_media_placeholder = has_body
+                && matches!(
+                    orig_txt.trim(),
+                    "[Ảnh]"
+                        | "[Hình ảnh]"
+                        | "[Ảnh đã thu hồi]"
+                        | "[Recalled photo]"
+                        | "[Video]"
+                        | "[Video đã thu hồi]"
+                        | "[Recalled video]"
+                        | "[GIF]"
+                );
+            if !is_media_placeholder {
+                orig_box = orig_box.child(render_bubble_rich_text(
+                    store,
+                    &orig_txt,
+                    (font_px - 1.0).max(12.0),
+                    (max_inner_w - 16.0).max(140.0),
+                    pal.text2,
+                    pal,
+                    cx,
+                ));
+                has_body = true;
+            }
+        }
+
+        if has_body {
+            wrap = wrap.child(orig_box);
         }
     }
     wrap.into_any_element()
@@ -6845,5 +7129,108 @@ mod tests {
             assert_eq!(voice_duration(&m), 5);
             assert_eq!(voice_duration_ms(&m), 4096);
         }
+    }
+
+    #[test]
+    fn recalled_orig_media_extracts_photo_and_video_from_orig_content() {
+        let orig_photo = serde_json::json!({
+            "href": "https://f-zalo.zdn.vn/normal.jpg",
+            "thumb": "https://f-zalo.zdn.vn/thumb.jpg",
+            "params": r#"{"hd":"https://f-zalo.zdn.vn/hd.jpg"}"#,
+        })
+        .to_string();
+        let m_photo = api::Message {
+            raw: serde_json::json!({
+                "orig_type": "chat.photo",
+                "orig_text": "[Ảnh]",
+                "orig_content": orig_photo,
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            recalled_orig_media(&m_photo),
+            Some((
+                "https://f-zalo.zdn.vn/hd.jpg".to_string(),
+                "https://f-zalo.zdn.vn/thumb.jpg".to_string(),
+                false,
+            ))
+        );
+
+        let orig_video = serde_json::json!({
+            "href": "https://f-zalo.zdn.vn/clip.mp4",
+            "thumb": "https://f-zalo.zdn.vn/clip_thumb.jpg",
+        })
+        .to_string();
+        let m_vid = api::Message {
+            raw: serde_json::json!({
+                "orig_type": "chat.video.msg",
+                "orig_text": "[Video]",
+                "orig_content": orig_video,
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        assert_eq!(
+            recalled_orig_media(&m_vid),
+            Some((
+                "https://f-zalo.zdn.vn/clip.mp4".to_string(),
+                "https://f-zalo.zdn.vn/clip_thumb.jpg".to_string(),
+                true,
+            ))
+        );
+
+        // Link preview web (chat.recommended / webchat có OG thumb hoặc chứa chữ "video") không được nhận nhầm là ảnh/video.
+        let orig_link = serde_json::json!({
+            "href": "https://example.com/watch-video/123",
+            "thumb": "https://cdn.example.com/og-preview.jpg",
+        })
+        .to_string();
+        let m_link = api::Message {
+            raw: serde_json::json!({
+                "orig_type": "chat.recommended",
+                "orig_text": "https://example.com/watch-video/123",
+                "orig_content": orig_link,
+            })
+            .to_string(),
+            ..Default::default()
+        };
+        assert_eq!(recalled_orig_media(&m_link), None);
+    }
+
+    #[test]
+    fn parse_quote_rejects_external_web_href_as_thumb() {
+        let v = serde_json::json!({
+            "quote": {
+                "owner": "Alice",
+                "msg": "Check this article",
+                "attach": serde_json::json!({
+                    "href": "https://news.example.com/article",
+                    "thumb": "https://news.example.com/og.jpg",
+                    "title": "News"
+                }).to_string()
+            }
+        });
+        let q = parse_quote(&v).expect("quote");
+        assert!(
+            q.thumb.is_empty(),
+            "external web URL must not be placed in quote thumb: {}",
+            q.thumb
+        );
+    }
+
+    #[test]
+    fn quote_of_hides_raw_zalo_photo_cdn_url_and_uses_thumb() {
+        let m = api::Message {
+            quote: Some(api::QuoteMeta {
+                owner: "Kiên Văn Long".into(),
+                msg: "https://photo-stal-3.zdn.vn/gr/589841b657e1fdbfa4f0/2aOboRIm.jpg".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let q = quote_of(&m).expect("quote");
+        assert!(!q.msg.contains("photo-stal"), "raw CDN URL must not leak: {}", q.msg);
+        assert_eq!(q.thumb, "https://photo-stal-3.zdn.vn/gr/589841b657e1fdbfa4f0/2aOboRIm.jpg");
     }
 }

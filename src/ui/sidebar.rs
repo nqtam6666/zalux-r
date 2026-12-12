@@ -161,6 +161,46 @@ pub fn thread_matches_search_query(th: &api::Thread, q_lower: &str, include_last
     false
 }
 
+/// Xếp hạng kết quả tìm kiếm hội thoại:
+/// - Ưu tiên người nhắn tin cá nhân (1-1) khớp TÊN lên đầu, sau đó nhóm/Cloud khớp tên, OA khớp tên,
+///   cuối cùng mới tới khớp nội dung tin cuối.
+/// - Trong cùng nhóm, ưu tiên người ĐÃ CÓ TIN NHẮN (`last_ts > 0`) trước người "Chưa có tin nhắn",
+///   khớp trọn từ (`quân` trước `quang`), và sắp xếp theo **nhắn tin gần đây nhất trước** (`last_ts` giảm dần).
+fn search_thread_rank(th: &api::Thread, q_lower: &str) -> (u8, u8, u8, std::cmp::Reverse<i64>) {
+    let q_fold = fold_vi_search(q_lower);
+    let name_fold = fold_vi_search(&th.name);
+    let name_matches = !q_fold.is_empty() && name_fold.contains(&q_fold);
+    let is_personal = !th.group && !th.oa && !th.cloud;
+
+    let whole_word = name_matches
+        && (name_fold == q_fold
+            || name_fold
+                .split(|c: char| !c.is_alphanumeric())
+                .any(|w| w == q_fold));
+
+    let tier = if name_matches {
+        if is_personal {
+            0
+        } else if !th.oa {
+            1
+        } else {
+            2
+        }
+    } else if is_personal {
+        3
+    } else {
+        4
+    };
+
+    // Hội thoại đã từng nhắn tin (`last_ts > 0`) luôn đứng trước hội thoại "Chưa có tin nhắn".
+    let no_activity = u8::from(th.last_ts <= 0);
+    // Khớp trọn từ (`quân`) ưu tiên trước khớp một phần (`quang`), nhưng trong cùng mức
+    // thì sắp theo thời gian nhắn gần đây nhất (`Reverse(last_ts)`).
+    let match_bucket = if whole_word { 0 } else { 1 };
+
+    (tier, no_activity, match_bucket, std::cmp::Reverse(th.last_ts))
+}
+
 /// Hội thoại có hoạt động thực sự để hiển thị trên danh sách Tin nhắn sidebar
 /// (không đổ hàng trăm bạn bè / nhóm chưa từng nhắn tin hay dòng ma `last == ""`).
 pub fn is_active_conversation(t: &api::Thread, active_id: Option<&str>) -> bool {
@@ -171,9 +211,19 @@ pub fn is_active_conversation(t: &api::Thread, active_id: Option<&str>) -> bool 
         || active_id.is_some_and(|aid| aid == t.id)
 }
 
-/// Hội thoại 1-1 từ người chưa có trong danh bạ (gom vào mục "Tin nhắn từ người lạ").
+/// Hội thoại 1-1 từ người chưa có trong danh bạ và mình CHƯA từng nhắn tin/trả lời
+/// (gom vào mục "Tin nhắn từ người lạ"). Khi mình đã gửi tin nhắn (`has_my_msg` / `last_mine`),
+/// hội thoại tự động rời khỏi "Người lạ" để hiển thị ở danh sách chính.
 pub fn is_stranger_thread(t: &api::Thread) -> bool {
-    !t.is_friend && !t.group && !t.oa && !t.cloud && !t.pinned && !t.archived && !t.hidden
+    !t.is_friend
+        && !t.has_my_msg
+        && !t.last_mine
+        && !t.group
+        && !t.oa
+        && !t.cloud
+        && !t.pinned
+        && !t.archived
+        && !t.hidden
 }
 
 /// Mục hiển thị trên danh sách hội thoại sidebar (hội thoại lẻ hoặc nhóm Tin nhắn từ người lạ).
@@ -284,6 +334,72 @@ pub fn build_sidebar_entries(
     entries
 }
 
+/// Đẩy các hội thoại đang có bản nháp (nhập chữ hoặc dán ảnh/tệp dở dang) lên đầu danh sách,
+/// sắp xếp theo thời gian chỉnh sửa nháp mới nhất giảm dần; giữ nguyên thứ tự tương đối của các mục còn lại.
+pub fn promote_draft_entries(
+    entries: &mut Vec<SidebarEntry>,
+    draft_timestamps: &HashMap<String, i64>,
+) {
+    if draft_timestamps.is_empty() || entries.len() <= 1 {
+        return;
+    }
+    let mut drafted: Vec<(i64, usize, SidebarEntry)> = Vec::new();
+    let mut rest: Vec<SidebarEntry> = Vec::with_capacity(entries.len());
+    for (idx, entry) in entries.drain(..).enumerate() {
+        let draft_ts = match &entry {
+            SidebarEntry::Thread(t) => draft_timestamps.get(&t.id).copied(),
+            SidebarEntry::StrangersGroup { .. } => None,
+        };
+        if let Some(ts) = draft_ts {
+            drafted.push((ts, idx, entry));
+        } else {
+            rest.push(entry);
+        }
+    }
+    if drafted.is_empty() {
+        *entries = rest;
+        return;
+    }
+    drafted.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries.reserve(drafted.len() + rest.len());
+    entries.extend(drafted.into_iter().map(|(_, _, e)| e));
+    entries.extend(rest);
+}
+
+fn format_draft_preview(draft: &crate::app::ThreadDraft, lang: Lang) -> String {
+    let text = draft
+        .text
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let att_count = draft.pending_attachments.len();
+    if att_count > 0 {
+        let all_images = draft.pending_attachments.iter().all(|a| a.is_image);
+        let tag = if all_images {
+            if att_count == 1 {
+                t(lang, "[Ảnh]", "[Photo]").to_string()
+            } else if lang.is_en() {
+                format!("[{att_count} photos]")
+            } else {
+                format!("[{att_count} ảnh]")
+            }
+        } else if att_count == 1 {
+            t(lang, "[Tệp]", "[File]").to_string()
+        } else if lang.is_en() {
+            format!("[{att_count} attachments]")
+        } else {
+            format!("[{att_count} ảnh/tệp]")
+        };
+        if text.is_empty() {
+            tag
+        } else {
+            format!("{tag} {text}")
+        }
+    } else {
+        text
+    }
+}
+
 fn resolve_label_colors(label_ids: &[i64], map: &HashMap<i64, String>) -> Vec<String> {
     label_ids
         .iter()
@@ -340,12 +456,45 @@ fn format_tab_unread(n: i64) -> String {
 }
 
 fn push_recent_search(store: &mut AppStore, tid: String) {
+    let tid = tid.trim().to_string();
     if tid.is_empty() {
         return;
     }
     store.recent_searches.retain(|x| x != &tid);
     store.recent_searches.insert(0, tid);
     store.recent_searches.truncate(10);
+    store.recent_searches_loaded = true;
+    store.recent_searches_version = store.recent_searches_version.wrapping_add(1);
+    api::save_recent_searches(&store.recent_searches);
+}
+
+fn remove_recent_search(store: &mut AppStore, tid: &str) {
+    store.recent_searches.retain(|x| x != tid);
+    store.recent_searches_loaded = true;
+    store.recent_searches_version = store.recent_searches_version.wrapping_add(1);
+    api::save_recent_searches(&store.recent_searches);
+}
+
+fn clear_recent_searches(store: &mut AppStore) {
+    store.recent_searches.clear();
+    store.recent_searches_loaded = true;
+    store.recent_searches_version = store.recent_searches_version.wrapping_add(1);
+    api::save_recent_searches(&store.recent_searches);
+}
+
+/// Chỉ trả đúng các hội thoại người dùng thực sự đã tìm kiếm (`recent_ids`), không tự điền
+/// thêm hội thoại mới nhảy tin từ danh sách `all` vào mục "Tìm gần đây".
+fn resolve_recent_search_threads<'a>(
+    recent_ids: &[String],
+    all: &'a [api::Thread],
+) -> Vec<&'a api::Thread> {
+    let mut recents = Vec::new();
+    for rid in recent_ids {
+        if let Some(th) = all.iter().find(|x| &x.id == rid && !x.hidden) {
+            recents.push(th);
+        }
+    }
+    recents
 }
 
 fn is_four_digit_pin(q: &str) -> bool {
@@ -369,6 +518,8 @@ pub struct SidebarView {
     notif_filter: usize,
     search_seq: u64,
     search_loading: bool,
+    search_cursor: usize,
+    search_quick_targets: Vec<(String, bool)>,
     last_search_sync: String,
     last_search_open: bool,
     last_filter_key: (bool, bool, bool, bool, Option<i64>),
@@ -430,6 +581,8 @@ impl SidebarView {
             notif_filter: 0,
             search_seq: 0,
             search_loading: false,
+            search_cursor: 0,
+            search_quick_targets: Vec::new(),
             last_search_sync: initial_search,
             last_search_open: initial_search_open,
             last_filter_key: (false, false, false, false, None),
@@ -447,19 +600,63 @@ impl SidebarView {
     ) {
         match event {
             InputEvent::Focus => {
-                let need_contacts = self.store.update(cx, |s, cx| {
-                    s.search_open = true;
-                    cx.notify();
-                    s.friends.is_empty()
-                });
+                let (need_contacts, need_recents, sess_gen, load_ver) =
+                    self.store.update(cx, |s, cx| {
+                        s.search_open = true;
+                        let need_r = !s.recent_searches_loaded && s.logged_in;
+                        if need_r {
+                            s.recent_searches_loaded = true;
+                        }
+                        cx.notify();
+                        (
+                            s.friends.is_empty(),
+                            need_r,
+                            s.session_gen,
+                            s.recent_searches_version,
+                        )
+                    });
                 if need_contacts {
                     social_actions::load_contacts_now(self.store.clone(), cx);
+                }
+                if need_recents {
+                    let store_c = self.store.clone();
+                    cx.spawn(async move |_this, cx: &mut AsyncApp| {
+                        let loaded = spawn_bg(async move {
+                            tokio::task::spawn_blocking(api::load_recent_searches)
+                                .await
+                                .unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if !loaded.is_empty() {
+                            store_c.update(cx, |s, cx| {
+                                if !s.logged_in
+                                    || s.session_gen != sess_gen
+                                    || s.recent_searches_version != load_ver
+                                {
+                                    return;
+                                }
+                                for id in loaded {
+                                    if !s.recent_searches.iter().any(|x| x == &id) {
+                                        s.recent_searches.push(id);
+                                    }
+                                }
+                                s.recent_searches.truncate(10);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
                 }
             }
             InputEvent::Change => {
                 let val = state.read(cx).value().to_string();
                 self.last_search_sync = val.clone();
+                self.search_cursor = 0;
                 let trimmed_empty = val.trim().is_empty();
+                if trimmed_empty {
+                    self.search_quick_targets.clear();
+                }
                 self.store.update(cx, |s, cx| {
                     s.search = val.clone();
                     if trimmed_empty {
@@ -592,6 +789,24 @@ impl SidebarView {
                             }
                         }
                     }
+                    return;
+                }
+                // Nhấn Enter mở nhanh kết quả đang chọn bằng phím mũi tên (mặc định mục đầu tiên).
+                if let Some((target_id, is_friend_only)) = self
+                    .search_quick_targets
+                    .get(self.search_cursor)
+                    .or_else(|| self.search_quick_targets.first())
+                    .cloned()
+                {
+                    self.store.update(cx, |s, _| {
+                        push_recent_search(s, target_id.clone());
+                    });
+                    self.close_search(_window, cx);
+                    if is_friend_only {
+                        social_actions::open_direct_chat(self.store.clone(), target_id, cx);
+                    } else {
+                        chat_actions::select_thread(self.store.clone(), target_id, cx);
+                    }
                 }
             }
             InputEvent::Blur => {}
@@ -720,6 +935,8 @@ impl SidebarView {
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_seq = self.search_seq.wrapping_add(1);
         self.search_loading = false;
+        self.search_cursor = 0;
+        self.search_quick_targets.clear();
         self.last_search_sync.clear();
         self.search_input.update(cx, |st, cx| {
             st.set_value("", window, cx);
@@ -741,6 +958,8 @@ impl SidebarView {
     fn clear_search_query(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search_seq = self.search_seq.wrapping_add(1);
         self.search_loading = false;
+        self.search_cursor = 0;
+        self.search_quick_targets.clear();
         self.last_search_sync.clear();
         self.search_input.update(cx, |st, cx| {
             st.set_value("", window, cx);
@@ -782,8 +1001,15 @@ impl SidebarView {
             active_id,
             labels,
             all_threads,
+            draft_timestamps,
         ) = {
             let s = self.store.read(cx);
+            let draft_timestamps: HashMap<String, i64> = s
+                .thread_drafts
+                .iter()
+                .filter(|(_, d)| !d.is_empty())
+                .map(|(k, d)| (k.clone(), d.updated_at))
+                .collect();
             (
                 s.search.clone(),
                 s.search_open,
@@ -799,6 +1025,7 @@ impl SidebarView {
                 s.active.clone(),
                 s.conv_labels.clone(),
                 s.threads.clone(),
+                draft_timestamps,
             )
         };
 
@@ -818,10 +1045,14 @@ impl SidebarView {
             .collect();
 
         // Chuẩn Zalo gốc: hội thoại đã ẩn KHÔNG BAO GIỜ hiện trong danh sách sidebar,
-        // chỉ hiện hội thoại có hoạt động thực sự (ghim / chưa đọc / Cloud / có tin cuối / đang mở).
+        // chỉ hiện hội thoại có hoạt động thực sự (ghim / chưa đọc / Cloud / có tin cuối / đang mở / có nháp).
         let visible_pool: Vec<api::Thread> = all_threads
             .iter()
-            .filter(|th| !th.hidden && is_active_conversation(th, active_id.as_deref()))
+            .filter(|th| {
+                !th.hidden
+                    && (is_active_conversation(th, active_id.as_deref())
+                        || draft_timestamps.contains_key(&th.id))
+            })
             .cloned()
             .collect();
 
@@ -891,6 +1122,33 @@ impl SidebarView {
                     window.focus(&fh, cx);
                 }),
             )
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, window, cx| {
+                let key = ev.keystroke.key.as_str();
+                match key {
+                    "down" => {
+                        let len = this.search_quick_targets.len();
+                        if len > 0 {
+                            cx.stop_propagation();
+                            this.search_cursor = (this.search_cursor + 1).min(len - 1);
+                            cx.notify();
+                        }
+                    }
+                    "up" => {
+                        if !this.search_quick_targets.is_empty() {
+                            cx.stop_propagation();
+                            this.search_cursor = this.search_cursor.saturating_sub(1);
+                            cx.notify();
+                        }
+                    }
+                    "escape" => {
+                        if this.store.read(cx).search_open {
+                            cx.stop_propagation();
+                            this.close_search(window, cx);
+                        }
+                    }
+                    _ => {}
+                }
+            }))
             .child(search_icon_el)
             .child(
                 div().flex_1().min_w_0().child(
@@ -1422,7 +1680,7 @@ impl SidebarView {
         let body: AnyElement = if in_search_mode {
             self.render_search_results(q, search_scope, &all_threads, &label_color_map, pal, lang, cx)
         } else {
-            let entries = build_sidebar_entries(
+            let mut entries = build_sidebar_entries(
                 &visible_pool,
                 tab_other,
                 stranger_mode,
@@ -1430,6 +1688,7 @@ impl SidebarView {
                 only_groups,
                 active_label,
             );
+            promote_draft_entries(&mut entries, &draft_timestamps);
 
             let mut list_col = div().flex_1().min_h_0().w_full().flex().flex_col();
 
@@ -1621,6 +1880,8 @@ impl SidebarView {
 
         // --- Trường hợp 1: Chưa nhập từ khoá -> Lọc nhanh (Nhắc bạn / Biểu cảm) & Tìm gần đây ---
         if q.is_empty() {
+            self.search_quick_targets.clear();
+            self.search_cursor = 0;
             let mentions_on = active_msg_filter == Some("mentions");
             let reacts_on = active_msg_filter == Some("reactions");
 
@@ -1777,29 +2038,40 @@ impl SidebarView {
                 return scroll.into_any_element();
             }
 
-            // Tìm gần đây (ẩn hoàn toàn hội thoại ẩn chưa mở khoá).
-            let mut recents: Vec<&api::Thread> = Vec::new();
-            for rid in &recent_ids {
-                if let Some(th) = all.iter().find(|x| &x.id == rid && !x.hidden) {
-                    recents.push(th);
-                }
-            }
-            for th in all.iter().filter(|x| !x.hidden) {
-                if recents.len() >= 10 {
-                    break;
-                }
-                if !recents.iter().any(|r| r.id == th.id) {
-                    recents.push(th);
-                }
-            }
+            // Tìm gần đây: chỉ hiển thị các hội thoại người dùng thực sự từng tìm
+            // (ẩn hoàn toàn hội thoại ẩn chưa mở khoá, không tự chèn hội thoại vừa có tin mới).
+            let recents = resolve_recent_search_threads(&recent_ids, all);
 
-            scroll = scroll.child(
-                div()
-                    .px(px(12.0))
-                    .pt(px(10.0))
-                    .pb(px(4.0))
-                    .child(section_title(t(lang, "Tìm gần đây", "Recent"), pal)),
-            );
+            let mut hdr = div()
+                .px(px(12.0))
+                .pt(px(10.0))
+                .pb(px(4.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(section_title(t(lang, "Tìm gần đây", "Recent"), pal));
+            if !recents.is_empty() {
+                hdr = hdr.child(
+                    div()
+                        .id("sr-recent-clear-all")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .text_size(px(11.5))
+                        .text_color(pal.muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface2).text_color(pal.text))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.store.update(cx, |s, cx| {
+                                clear_recent_searches(s);
+                                cx.notify();
+                            });
+                        }))
+                        .child(t(lang, "Xoá tất cả", "Clear all")),
+                );
+            }
+            scroll = scroll.child(hdr);
 
             if recents.is_empty() {
                 scroll = scroll.child(centered_note(
@@ -1843,6 +2115,7 @@ impl SidebarView {
                         );
                     }
 
+                    let tid_rm = th.id.clone();
                     scroll = scroll.child(
                         div()
                             .id(ElementId::Name(SharedString::from(format!(
@@ -1876,6 +2149,33 @@ impl SidebarView {
                                     .text_color(pal.text)
                                     .truncate()
                                     .child(th.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!(
+                                        "sr-recent-rm-{}",
+                                        th.id
+                                    ))))
+                                    .size(px(22.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface3))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let id_del = tid_rm.clone();
+                                        this.store.update(cx, |s, cx| {
+                                            remove_recent_search(s, &id_del);
+                                            cx.notify();
+                                        });
+                                    }))
+                                    .child(icon(IconKind::Close, 11.5, pal.muted)),
                             ),
                     );
                 }
@@ -1904,7 +2204,7 @@ impl SidebarView {
             Vec::new()
         };
 
-        let matched_threads: Vec<&api::Thread> = if scope != 3 {
+        let mut matched_threads: Vec<&api::Thread> = if scope != 3 {
             all.iter()
                 .filter(|th| thread_matches_search_query(th, &q, true))
                 .filter(|th| match scope {
@@ -1917,6 +2217,7 @@ impl SidebarView {
         } else {
             Vec::new()
         };
+        matched_threads.sort_by_key(|th| search_thread_rank(th, &q));
 
         let matched_friends: Vec<&api::FriendItem> = if scope == 0 || scope == 1 {
             friends
@@ -2069,6 +2370,23 @@ impl SidebarView {
             return scroll.into_any_element();
         }
 
+        // Cập nhật danh sách mục tiêu chọn nhanh bằng phím mũi tên Lên/Xuống + Enter.
+        let mut quick_targets: Vec<(String, bool)> = Vec::new();
+        for th in matched_threads.iter().take(30) {
+            quick_targets.push((th.id.clone(), false));
+        }
+        for f in &matched_friends {
+            quick_targets.push((f.uid.clone(), true));
+        }
+        self.search_quick_targets = quick_targets;
+        if self.search_quick_targets.is_empty() {
+            self.search_cursor = 0;
+        } else if self.search_cursor >= self.search_quick_targets.len() {
+            self.search_cursor = self.search_quick_targets.len() - 1;
+        }
+        let kb_cursor = self.search_cursor;
+        let mut quick_idx = 0usize;
+
         // 2) Hội thoại khớp
         if !matched_threads.is_empty() {
             scroll = scroll.child(
@@ -2087,7 +2405,9 @@ impl SidebarView {
                     )),
             );
             for th in matched_threads.iter().take(30) {
-                let is_active = active_id.as_deref() == Some(th.id.as_str());
+                let is_active =
+                    quick_idx == kb_cursor || active_id.as_deref() == Some(th.id.as_str());
+                quick_idx += 1;
                 let t_labels = resolve_label_colors(&th.label_ids, label_color_map);
                 let row = render_thread_row(
                     &self.store,
@@ -2122,6 +2442,8 @@ impl SidebarView {
                     )),
             );
             for f in matched_friends {
+                let is_kb_sel = quick_idx == kb_cursor;
+                quick_idx += 1;
                 let uid = f.uid.clone();
                 let av = render_avatar(
                     &self.store,
@@ -2150,6 +2472,7 @@ impl SidebarView {
                         .flex()
                         .items_center()
                         .gap(px(10.0))
+                        .when(is_kb_sel, |el| el.bg(pal.accent_soft))
                         .cursor_pointer()
                         .hover(move |s| s.bg(pal.surface2))
                         .on_click(cx.listener(move |this, _, window, cx| {
@@ -4630,27 +4953,54 @@ fn render_thread_row(
         );
     }
 
-    if let Some(ico) = preview_icon {
-        sub_row = sub_row.child(icon(ico, 12.0, pal.muted));
-    }
+    let active_draft = store
+        .read(cx)
+        .thread_drafts
+        .get(&thread.id)
+        .filter(|d| !d.is_empty())
+        .cloned();
 
-    let preview_full = if sender_prefix.is_empty() {
-        preview
+    if let Some(draft) = active_draft {
+        sub_row = sub_row.child(
+            div()
+                .flex_shrink_0()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(pal.danger)
+                .child(t(lang, "Chưa gửi:", "Draft:")),
+        );
+        let draft_preview = format_draft_preview(&draft, lang);
+        sub_row = sub_row.child(render_inline_preview_text(
+            store,
+            &draft_preview,
+            12.5,
+            pal.text2,
+            FontWeight::NORMAL,
+            cx,
+        ));
     } else {
-        format!("{sender_prefix}{preview}")
-    };
-    sub_row = sub_row.child(render_inline_preview_text(
-        store,
-        &preview_full,
-        12.5,
-        if has_unread { pal.text2 } else { pal.muted },
-        if has_unread {
-            FontWeight::MEDIUM
+        if let Some(ico) = preview_icon {
+            sub_row = sub_row.child(icon(ico, 12.0, pal.muted));
+        }
+
+        let preview_full = if sender_prefix.is_empty() {
+            preview
         } else {
-            FontWeight::NORMAL
-        },
-        cx,
-    ));
+            format!("{sender_prefix}{preview}")
+        };
+        sub_row = sub_row.child(render_inline_preview_text(
+            store,
+            &preview_full,
+            12.5,
+            if has_unread { pal.text2 } else { pal.muted },
+            if has_unread {
+                FontWeight::MEDIUM
+            } else {
+                FontWeight::NORMAL
+            },
+            cx,
+        ));
+    }
 
     if thread.muted {
         sub_row = sub_row.child(icon(IconKind::Mute, 12.0, pal.faint));
@@ -5567,5 +5917,206 @@ mod tests {
         assert!(!is_four_digit_pin("123"));
         assert!(!is_four_digit_pin("12345"));
         assert!(!is_four_digit_pin("12a4"));
+    }
+
+    #[test]
+    fn promote_draft_entries_moves_active_drafts_to_top_by_recency() {
+        let pinned = api::Thread {
+            id: "pinned".into(),
+            pinned: true,
+            last: "hello".into(),
+            last_ts: 100,
+            ..Default::default()
+        };
+        let newest = api::Thread {
+            id: "newest".into(),
+            is_friend: true,
+            last: "tin moi".into(),
+            last_ts: 900,
+            ..Default::default()
+        };
+        let older_a = api::Thread {
+            id: "g_ios".into(),
+            group: true,
+            last: "tin cu".into(),
+            last_ts: 300,
+            ..Default::default()
+        };
+        let older_b = api::Thread {
+            id: "g_music".into(),
+            group: true,
+            last: "nhac".into(),
+            last_ts: 200,
+            ..Default::default()
+        };
+
+        let mut entries = vec![
+            SidebarEntry::Thread(pinned.clone()),
+            SidebarEntry::Thread(newest.clone()),
+            SidebarEntry::Thread(older_a.clone()),
+            SidebarEntry::Thread(older_b.clone()),
+        ];
+
+        let mut drafts = HashMap::new();
+        drafts.insert("g_ios".to_string(), 1000);
+        drafts.insert("g_music".to_string(), 2000);
+        promote_draft_entries(&mut entries, &drafts);
+
+        assert_eq!(
+            entries,
+            vec![
+                SidebarEntry::Thread(older_b),
+                SidebarEntry::Thread(older_a),
+                SidebarEntry::Thread(pinned),
+                SidebarEntry::Thread(newest),
+            ]
+        );
+    }
+
+    #[test]
+    fn format_draft_preview_handles_text_and_pasted_images() {
+        let mut d = crate::app::ThreadDraft {
+            text: "  hello\nworld  ".to_string(),
+            ..Default::default()
+        };
+        assert_eq!(format_draft_preview(&d, Lang::Vi), "hello world");
+
+        d.pending_attachments.push(crate::app::PendingAttachment {
+            path: "a.png".into(),
+            name: "a.png".into(),
+            preview_url: "a.png".into(),
+            is_image: true,
+        });
+        assert_eq!(format_draft_preview(&d, Lang::Vi), "[Ảnh] hello world");
+
+        d.text.clear();
+        assert_eq!(format_draft_preview(&d, Lang::Vi), "[Ảnh]");
+        assert_eq!(format_draft_preview(&d, Lang::En), "[Photo]");
+    }
+
+    #[test]
+    fn recent_search_threads_only_includes_actual_searches() {
+        let mut t1 = api::Thread::default();
+        t1.id = "u1".into();
+        t1.name = "Alice".into();
+        let mut t2 = api::Thread::default();
+        t2.id = "g1".into();
+        t2.name = "Active Group".into();
+        let mut hidden = api::Thread::default();
+        hidden.id = "h1".into();
+        hidden.name = "Secret".into();
+        hidden.hidden = true;
+
+        let all = vec![t1, t2, hidden];
+        // Chưa tìm gì -> danh sách Tìm gần đây phải rỗng, không tự lấy hội thoại đang có tin mới.
+        assert!(resolve_recent_search_threads(&[], &all).is_empty());
+
+        // Chỉ trả đúng hội thoại đã tìm và không bị ẩn.
+        let picked = resolve_recent_search_threads(&["u1".into(), "h1".into()], &all);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].id, "u1");
+    }
+
+    #[test]
+    fn stranger_thread_exits_strangers_once_user_has_messaged() {
+        let incoming_only = api::Thread {
+            id: "s_in".into(),
+            is_friend: false,
+            last_mine: false,
+            has_my_msg: false,
+            ..Default::default()
+        };
+        assert!(is_stranger_thread(&incoming_only));
+
+        let replied_last_mine = api::Thread {
+            id: "s_mine".into(),
+            is_friend: false,
+            last_mine: true,
+            has_my_msg: false,
+            ..Default::default()
+        };
+        assert!(!is_stranger_thread(&replied_last_mine));
+
+        // Đã từng nhắn tin qua lại (dù tin cuối là của đối phương) -> không quay lại Người lạ.
+        let replied_earlier = api::Thread {
+            id: "s_hist".into(),
+            is_friend: false,
+            last_mine: false,
+            has_my_msg: true,
+            ..Default::default()
+        };
+        assert!(!is_stranger_thread(&replied_earlier));
+    }
+
+    #[test]
+    fn search_ranking_prioritizes_personal_name_matches_over_groups_and_last_msg() {
+        let group_new = api::Thread {
+            id: "g1".into(),
+            name: "Cộng Đồng MMO Việt Nam".into(),
+            group: true,
+            last_ts: 9000,
+            ..Default::default()
+        };
+        let group_last_only = api::Thread {
+            id: "g2".into(),
+            name: "Cloud247.vn".into(),
+            group: true,
+            last: "Nam: Check Proxy".into(),
+            last_ts: 9500,
+            ..Default::default()
+        };
+        let oa_match = api::Thread {
+            id: "oa1".into(),
+            name: "Vietnam Post".into(),
+            oa: true,
+            last_ts: 8000,
+            ..Default::default()
+        };
+        let person_old = api::Thread {
+            id: "u1".into(),
+            name: "Nguyễn Hoài Nam".into(),
+            is_friend: true,
+            last_ts: 1000,
+            ..Default::default()
+        };
+        let mut list = vec![&group_last_only, &group_new, &oa_match, &person_old];
+        list.sort_by_key(|th| search_thread_rank(th, "nam"));
+        let ids: Vec<&str> = list.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(ids, vec!["u1", "g1", "oa1", "g2"]);
+
+        // Cùng khớp cá nhân: người nhắn gần đây nhất đứng trước người chưa có tin nhắn (`last_ts == 0`),
+        // và khớp trọn từ (`quân`) đứng trước khớp một phần (`quang`).
+        let quan_empty = api::Thread {
+            id: "u_empty".into(),
+            name: "Quân".into(),
+            is_friend: true,
+            last_ts: 0,
+            ..Default::default()
+        };
+        let quan_recent = api::Thread {
+            id: "u_recent".into(),
+            name: "Quân - web".into(),
+            is_friend: false,
+            last_ts: 5000,
+            ..Default::default()
+        };
+        let quan_older = api::Thread {
+            id: "u_older".into(),
+            name: "Anh Quân Phạm".into(),
+            is_friend: true,
+            last_ts: 4000,
+            ..Default::default()
+        };
+        let quang_newest = api::Thread {
+            id: "u_quang".into(),
+            name: "Phạm Quang Huy".into(),
+            is_friend: true,
+            last_ts: 6000,
+            ..Default::default()
+        };
+        let mut qlist = vec![&quan_empty, &quang_newest, &quan_older, &quan_recent];
+        qlist.sort_by_key(|th| search_thread_rank(th, "quân"));
+        let qids: Vec<&str> = qlist.iter().map(|t| t.id.as_str()).collect();
+        assert_eq!(qids, vec!["u_recent", "u_older", "u_quang", "u_empty"]);
     }
 }

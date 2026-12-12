@@ -459,13 +459,67 @@ pub async fn save_file_dialog_native(
     dlg.save_file().await.map(|h| h.path().to_path_buf())
 }
 
+fn spawn_shell_open(target: String) {
+    tokio_rt().spawn_blocking(move || {
+        #[cfg(target_os = "windows")]
+        {
+            use std::ffi::OsStr;
+            use std::os::windows::ffi::OsStrExt;
+            use windows_sys::Win32::System::Com::{
+                COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+            };
+            use windows_sys::Win32::UI::Shell::ShellExecuteW;
+            use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+            let hr = unsafe {
+                CoInitializeEx(
+                    std::ptr::null_mut(),
+                    (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+                )
+            };
+            let com_inited = hr >= 0;
+
+            let verb: Vec<u16> = OsStr::new("open")
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let wide: Vec<u16> = OsStr::new(&target)
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let res = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    verb.as_ptr(),
+                    wide.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+            if com_inited {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+            if (res as isize) <= 32 {
+                let _ = open::that_detached(&target);
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = open::that_detached(&target);
+        }
+    });
+}
+
 pub fn open_external(url: &str) {
     let u = url.trim();
     let low = u.to_ascii_lowercase();
     if !low.starts_with("http://") && !low.starts_with("https://") {
         return;
     }
-    let _ = open::that_detached(u);
+    spawn_shell_open(u.to_string());
 }
 
 pub fn open_local(path: &str) {
@@ -473,7 +527,7 @@ pub fn open_local(path: &str) {
     if p.is_empty() {
         return;
     }
-    let _ = open::that_detached(p);
+    spawn_shell_open(p.to_string());
 }
 
 /// Mở thư mục chứa tệp trên trình quản lý tệp hệ thống (ưu tiên highlight đúng tệp qua DBus FileManager1 trên Linux).

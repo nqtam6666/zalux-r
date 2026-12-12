@@ -55,6 +55,8 @@ pub struct AppStore {
     pub search_scope: usize,
     pub search_msg_filter: Option<&'static str>,
     pub recent_searches: Vec<String>,
+    pub recent_searches_loaded: bool,
+    pub recent_searches_version: u64,
     pub only_unread: bool,
     pub only_groups: bool,
     pub stranger_filter: bool,
@@ -78,6 +80,8 @@ pub struct AppStore {
     pub composer_fmt_open: bool,
     pub composer_fmt: ComposerFmt,
     pub rich_styles_json: Option<Value>,
+    /// Bản nháp soạn dở lưu riêng theo từng `thread_id` (tách biệt hoàn toàn giữa các hội thoại).
+    pub thread_drafts: HashMap<String, ThreadDraft>,
     pub typing_until: u64,
 
     // --- Panel Thông tin & Popup Nhóm/Người ---
@@ -299,6 +303,8 @@ impl AppStore {
             search_scope: 0,
             search_msg_filter: None,
             recent_searches: Vec::new(),
+            recent_searches_loaded: false,
+            recent_searches_version: 0,
             only_unread: false,
             only_groups: false,
             stranger_filter: false,
@@ -320,6 +326,7 @@ impl AppStore {
             composer_fmt_open: false,
             composer_fmt: ComposerFmt::default(),
             rich_styles_json: None,
+            thread_drafts: HashMap::new(),
             typing_until: 0,
             show_info: false,
             group_popup_open: false,
@@ -474,6 +481,61 @@ impl AppStore {
         self.group_member_index =
             std::sync::Arc::new(api::GroupMemberIndex::from_members(&info.members));
         self.group_info = info;
+        if self.is_active_group_send_locked() {
+            self.sticker_open = false;
+            self.reply_to = None;
+        }
+    }
+
+    /// Trả về `true` nếu hội thoại nhóm `tid` đã bật khoá gửi tin nhắn (`lockSendMsg`)
+    /// và tài khoản hiện tại không phải trưởng/phó nhóm.
+    pub fn is_group_send_locked(&self, tid: &str) -> bool {
+        let is_group = self
+            .threads
+            .iter()
+            .find(|t| t.id == tid)
+            .map(|t| t.group)
+            .unwrap_or(false);
+        if !is_group {
+            return false;
+        }
+        let same_gid = |a: &str, b: &str| {
+            let na = a.trim().strip_prefix("group/").unwrap_or(a.trim());
+            let nb = b.trim().strip_prefix("group/").unwrap_or(b.trim());
+            !na.is_empty() && na == nb
+        };
+        let gi = if same_gid(&self.group_info.id, tid) {
+            &self.group_info
+        } else if let Some(cached) = self.group_info_cache.get(tid) {
+            cached
+        } else {
+            return false;
+        };
+        if !gi.settings.lock_send_msg {
+            return false;
+        }
+        let me_uid = if !self.me.uid.is_empty() {
+            self.me.uid.as_str()
+        } else {
+            self.my_uid.as_str()
+        };
+        if !me_uid.is_empty() {
+            let is_leader = !gi.creator_id.is_empty() && gi.creator_id == me_uid;
+            let is_admin = is_leader
+                || gi.admin_ids.iter().any(|a| a == me_uid)
+                || gi.members.iter().any(|m| m.uid == me_uid && m.admin);
+            if is_admin {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Trả về `true` nếu hội thoại đang mở là nhóm không cho phép tài khoản hiện tại gửi tin nhắn.
+    pub fn is_active_group_send_locked(&self) -> bool {
+        self.active
+            .as_deref()
+            .is_some_and(|tid| self.is_group_send_locked(tid))
     }
 
     /// Chèn `GroupInfo` vào `group_info_cache` có trần tối đa `GROUP_INFO_CACHE_CAP` (64).
@@ -586,6 +648,7 @@ impl AppStore {
         self.composer_fmt_open = false;
         self.composer_fmt.clear();
         self.rich_styles_json = None;
+        self.thread_drafts.clear();
         self.typing_until = 0;
         self.reply_to = None;
 
@@ -635,6 +698,8 @@ impl AppStore {
         self.label_filter = None;
         self.conv_labels.clear();
         self.recent_searches.clear();
+        self.recent_searches_loaded = false;
+        self.recent_searches_version = self.recent_searches_version.wrapping_add(1);
         self.unlocked_hidden.clear();
 
         self.sticker_open = false;
@@ -696,6 +761,103 @@ impl AppStore {
     pub fn active_thread(&self) -> Option<&api::Thread> {
         let tid = self.active.as_deref()?;
         self.threads.iter().find(|t| t.id == tid)
+    }
+
+    /// Kiểm tra ô soạn tin hiện tại có nội dung soạn dở (chữ không rỗng hoặc ảnh/tệp dán sẵn) không.
+    pub fn has_active_composer_draft(&self) -> bool {
+        !self.draft.trim().is_empty() || !self.pending_attachments.is_empty()
+    }
+
+    /// Đồng bộ trạng thái soạn tin hiện tại vào `thread_drafts` cho hội thoại đang mở.
+    /// Trả về `true` nếu danh sách sidebar cần vẽ lại (hội thoại mới có nháp, vừa xoá hết nháp,
+    /// hoặc vừa nhảy lên vị trí nháp mới nhất).
+    pub fn sync_active_draft(&mut self, now_ms: i64) -> bool {
+        let Some(tid) = self.active.clone() else {
+            return false;
+        };
+        if !self.has_active_composer_draft() {
+            return self.thread_drafts.remove(&tid).is_some();
+        }
+        let prev_ts = self.thread_drafts.get(&tid).map(|d| d.updated_at);
+        let max_other_ts = self
+            .thread_drafts
+            .iter()
+            .filter(|(k, d)| k.as_str() != tid.as_str() && !d.is_empty())
+            .map(|(_, d)| d.updated_at)
+            .max()
+            .unwrap_or(0);
+        let next_ts = now_ms
+            .max(max_other_ts.saturating_add(1))
+            .max(prev_ts.unwrap_or(0));
+        let sidebar_changed = prev_ts.is_none() || prev_ts.unwrap_or(0) <= max_other_ts;
+        self.thread_drafts.insert(
+            tid,
+            ThreadDraft {
+                text: self.draft.clone(),
+                pending_attachments: self.pending_attachments.clone(),
+                composer_fmt: self.composer_fmt.clone(),
+                rich_styles_json: self.rich_styles_json.clone(),
+                reply_to: self.reply_to.clone(),
+                updated_at: next_ts,
+            },
+        );
+        sidebar_changed
+    }
+
+    /// Lưu nháp của hội thoại cũ (nếu có) và nạp nháp riêng của hội thoại mới (hoặc làm mới hoàn toàn).
+    pub fn switch_composer_draft(&mut self, new_tid: &str, now_ms: i64) {
+        if let Some(old_tid) = self.active.clone() {
+            if old_tid == new_tid {
+                return;
+            }
+            if self.has_active_composer_draft() {
+                let updated_at = self
+                    .thread_drafts
+                    .get(&old_tid)
+                    .map(|d| d.updated_at)
+                    .filter(|&ts| ts > 0)
+                    .unwrap_or(now_ms);
+                self.thread_drafts.insert(
+                    old_tid,
+                    ThreadDraft {
+                        text: self.draft.clone(),
+                        pending_attachments: self.pending_attachments.clone(),
+                        composer_fmt: self.composer_fmt.clone(),
+                        rich_styles_json: self.rich_styles_json.clone(),
+                        reply_to: self.reply_to.clone(),
+                        updated_at,
+                    },
+                );
+            } else {
+                self.thread_drafts.remove(&old_tid);
+            }
+        }
+
+        if let Some(saved) = self.thread_drafts.get(new_tid).filter(|d| !d.is_empty()).cloned() {
+            self.draft = saved.text;
+            self.pending_attachments = saved.pending_attachments;
+            self.composer_fmt = saved.composer_fmt;
+            self.rich_styles_json = saved.rich_styles_json;
+            self.reply_to = saved.reply_to;
+        } else {
+            self.thread_drafts.remove(new_tid);
+            self.draft.clear();
+            self.pending_attachments.clear();
+            self.composer_fmt.clear_content();
+            self.rich_styles_json = None;
+            self.reply_to = None;
+        }
+    }
+
+    /// Xoá sạch nháp và đính kèm đang soạn của hội thoại hiện tại (sau khi gửi hoặc rời hội thoại).
+    pub fn clear_active_draft(&mut self) {
+        if let Some(tid) = self.active.as_deref() {
+            self.thread_drafts.remove(tid);
+        }
+        self.draft.clear();
+        self.pending_attachments.clear();
+        self.composer_fmt.clear_content();
+        self.rich_styles_json = None;
     }
 
     pub fn unread_total(&self) -> i64 {
@@ -1074,4 +1236,101 @@ pub fn build_lightbox_gallery(
         items.len().saturating_sub(1)
     };
     (items, index)
+}
+
+#[cfg(test)]
+mod draft_tests {
+    use super::*;
+
+    #[test]
+    fn switching_threads_isolates_text_and_pending_images() {
+        let mut s = AppStore::new();
+        s.active = Some("g_ios".to_string());
+        s.draft = "NQTAM TEST - ở group chat change IOS".to_string();
+        s.pending_attachments.push(PendingAttachment {
+            path: "/tmp/pasted.png".to_string(),
+            name: "pasted.png".to_string(),
+            preview_url: "/tmp/pasted.png".to_string(),
+            is_image: true,
+        });
+        assert!(s.sync_active_draft(1000));
+        // Tiếp tục gõ khi đã là nháp mới nhất -> không cần notify lại sidebar trên từng phím.
+        s.draft.push('!');
+        assert!(!s.sync_active_draft(1005));
+
+        // Chuyển sang nhóm khác -> ô nhập phải mới hoàn toàn.
+        s.switch_composer_draft("g_music", 1010);
+        s.active = Some("g_music".to_string());
+        assert!(s.draft.is_empty());
+        assert!(s.pending_attachments.is_empty());
+        assert!(s.reply_to.is_none());
+
+        // Quay lại nhóm cũ -> khôi phục nguyên văn bản và ảnh đã dán dở.
+        s.switch_composer_draft("g_ios", 1020);
+        s.active = Some("g_ios".to_string());
+        assert_eq!(s.draft, "NQTAM TEST - ở group chat change IOS!");
+        assert_eq!(s.pending_attachments.len(), 1);
+        assert_eq!(s.pending_attachments[0].name, "pasted.png");
+
+        // Xoá nháp khi gửi -> biến mất khỏi thread_drafts.
+        s.clear_active_draft();
+        assert!(!s.thread_drafts.contains_key("g_ios"));
+        assert!(s.draft.is_empty());
+        assert!(s.pending_attachments.is_empty());
+    }
+
+    #[test]
+    fn whitespace_only_draft_does_not_stick() {
+        let mut s = AppStore::new();
+        s.active = Some("g1".to_string());
+        s.draft = "   \n\t ".to_string();
+        assert!(!s.sync_active_draft(500));
+        assert!(!s.thread_drafts.contains_key("g1"));
+    }
+
+    #[test]
+    fn group_send_lock_blocks_regular_members_but_allows_admins() {
+        let mut s = AppStore::new();
+        s.my_uid = "u_member".to_string();
+        s.active = Some("group/100".to_string());
+        s.threads.push(api::Thread {
+            id: "group/100".to_string(),
+            group: true,
+            ..Default::default()
+        });
+
+        let mut gi = api::GroupInfo {
+            id: "100".to_string(),
+            creator_id: "u_owner".to_string(),
+            admin_ids: vec!["u_deputy".to_string()],
+            ..Default::default()
+        };
+        gi.settings.lock_send_msg = false;
+        s.set_group_info(gi.clone());
+        assert!(!s.is_active_group_send_locked());
+
+        // Bật lockSendMsg -> thành viên thường bị khoá gửi tin nhắn.
+        gi.settings.lock_send_msg = true;
+        s.set_group_info(gi.clone());
+        assert!(s.is_active_group_send_locked());
+
+        // Trưởng nhóm vẫn được gửi tin nhắn.
+        s.my_uid = "u_owner".to_string();
+        assert!(!s.is_active_group_send_locked());
+
+        // Phó nhóm vẫn được gửi tin nhắn.
+        s.my_uid = "u_deputy".to_string();
+        assert!(!s.is_active_group_send_locked());
+
+        // Thành viên có cờ admin=true trong members vẫn được gửi.
+        s.my_uid = "u_mod".to_string();
+        assert!(s.is_active_group_send_locked());
+        gi.members.push(api::GroupMember {
+            uid: "u_mod".to_string(),
+            admin: true,
+            ..Default::default()
+        });
+        s.set_group_info(gi);
+        assert!(!s.is_active_group_send_locked());
+    }
 }

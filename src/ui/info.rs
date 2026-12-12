@@ -3779,7 +3779,13 @@ pub fn render_person_card(
         .child(icon(IconKind::Close, 15.0, hex(0xffffff)));
 
     // Avatar + Tên + Badges
-    let av_click_u = avatar.clone();
+    let av_click_u = if is_self && !me.full_avatar.is_empty() {
+        me.full_avatar.clone()
+    } else if let Some(d) = detail.filter(|x| !x.full_avatar.is_empty()) {
+        d.full_avatar.clone()
+    } else {
+        avatar.clone()
+    };
     let st_avlb = store.clone();
     let mut badges = div().flex().flex_wrap().justify_center().gap(px(5.0));
     if is_online {

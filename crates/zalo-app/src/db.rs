@@ -945,6 +945,10 @@ fn init_schema(conn: &rusqlite::Connection) -> Result<(), String> {
             "CREATE INDEX IF NOT EXISTS idx_messages_ts ON messages(ts DESC)",
             [],
         );
+        let _ = conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_messages_me_active_thread ON messages(thread_id) WHERE direction = 'me' AND COALESCE(trashed, 0) = 0",
+            [],
+        );
         // Backfill 1 lần `sender_uid` từ cột `sender` cho các dòng còn giữ UID số hoặc globalId 32 ký tự.
         let sender_uid_done = conn
             .query_row(
@@ -5473,6 +5477,28 @@ fn merge_call_content(old: &str, new: &str) -> String {
         .unwrap_or_default()
     }
 
+    /// Tập `thread_id` đã từng có ít nhất 1 tin nhắn do chính mình gửi (`direction = 'me'`, chưa vào thùng rác).
+    /// Dùng để đưa hội thoại với người lạ ra khỏi mục "Tin nhắn từ người lạ" ngay khi mình đã nhắn tin/trả lời.
+    pub fn threads_with_my_messages(&self) -> std::collections::HashSet<String> {
+        self.with_read(|conn| {
+            let mut out = std::collections::HashSet::new();
+            let Ok(mut stmt) = conn.prepare(
+                "SELECT DISTINCT thread_id FROM messages WHERE direction = 'me' AND COALESCE(trashed, 0) = 0",
+            ) else {
+                return out;
+            };
+            if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+                for tid in rows.flatten() {
+                    if !tid.is_empty() {
+                        out.insert(tid);
+                    }
+                }
+            }
+            out
+        })
+        .unwrap_or_default()
+    }
+
     /// Gộp cả preview lẫn sender_meta tin cuối theo lô trong ĐÚNG 1 lượt truy vấn SQLite
     /// (1 lần `all_deleted_msg_ids_by_thread` + 1 câu `LIMIT 25` mỗi hội thoại thay vì 2 lượt).
     pub fn latest_preview_and_sender_batch(
@@ -6013,6 +6039,136 @@ fn merge_call_content(old: &str, new: &str) -> String {
              WHERE id = ?1",
             rusqlite::params![id, now, now_ms],
         );
+    }
+
+    /// Đánh dấu hội thoại đã đọc khi tin nhắn của chính mình (`mine == true`) đến qua WS,
+    /// NHƯNG chỉ xoá `unread` khi `msg_ts >= last_ts` (tức là tin mới nhất của hội thoại).
+    /// Nếu là tin cũ bị replay lại từ hàng đợi WS `cmd 510/511` (`msg_ts < last_ts`), chỉ
+    /// tịnh tiến `last_seen_ts` tới `msg_ts` mà không xoá badge chưa đọc của tin mới hơn.
+    pub fn mark_thread_read_if_latest(&self, id: &str, msg_ts: i64) -> bool {
+        let id = id.trim();
+        if id.is_empty() || id == "0" {
+            return false;
+        }
+        let Ok(conn) = self.lock() else { return false };
+        let now = now_seconds();
+        let now_ms = now * 1000;
+        let existing_last_ts: Option<i64> = conn
+            .prepare_cached("SELECT COALESCE(last_ts, 0) FROM conversations WHERE id = ?1")
+            .and_then(|mut st| st.query_row(rusqlite::params![id], |r| r.get::<_, i64>(0)))
+            .ok();
+        if let Some(last_ts) = existing_last_ts {
+            if msg_ts > 0 && last_ts > msg_ts {
+                let _ = conn.execute(
+                    "UPDATE conversations SET
+                        last_seen_ts = MAX(COALESCE(last_seen_ts, 0), ?2),
+                        updated_at = ?3
+                     WHERE id = ?1",
+                    rusqlite::params![id, msg_ts, now],
+                );
+                return false;
+            }
+        }
+        let _ = conn.execute(
+            "INSERT INTO conversations (id, updated_at) VALUES (?1, ?2)
+             ON CONFLICT(id) DO NOTHING",
+            rusqlite::params![id, now],
+        );
+        let eff_ts = if msg_ts > 0 { msg_ts } else { now_ms };
+        let _ = conn.execute(
+            "UPDATE conversations SET
+                unread = 0,
+                last_seen_ts = MAX(COALESCE(last_seen_ts, 0), CASE WHEN last_ts > 0 THEN last_ts ELSE ?3 END),
+                last_seen_msg_id = CASE WHEN trim(last_msg_id) != ''
+                                        THEN last_msg_id ELSE last_seen_msg_id END,
+                updated_at = ?2
+             WHERE id = ?1",
+            rusqlite::params![id, now, eff_ts],
+        );
+        true
+    }
+
+    /// Áp dụng mốc đã đọc từ server (`clearUnreads[]` trong WS `cmd 504/524` hoặc `510/511`).
+    /// Trả `true` khi mốc đọc bao phủ tới tin mới nhất hiện có (đã xoá `unread = 0` và UI
+    /// nên phát `clear_unread`); trả `false` khi mốc `last_msg_id` cũ hơn tin mới nhất trong
+    /// hội thoại (không xoá badge chưa đọc của các tin đến sau mốc đó).
+    pub fn apply_read_watermark(&self, id: &str, last_msg_id: &str) -> bool {
+        let id = id.trim();
+        if id.is_empty() || id == "0" {
+            return false;
+        }
+        let wm_id = last_msg_id.trim();
+        let wm_num = wm_id.parse::<i64>().ok().filter(|&n| n > 0).unwrap_or(0);
+        let Ok(conn) = self.lock() else { return false };
+        let now = now_seconds();
+        let now_ms = now * 1000;
+
+        let wm_ts: Option<i64> = if !wm_id.is_empty() && wm_id != "0" {
+            conn.prepare_cached(
+                "SELECT ts FROM messages WHERE msg_id = ?1 AND thread_id = ?2 LIMIT 1",
+            )
+            .and_then(|mut st| st.query_row(rusqlite::params![wm_id, id], |r| r.get::<_, i64>(0)))
+            .ok()
+        } else {
+            None
+        };
+
+        let existing: Option<(i64, String)> = conn
+            .prepare_cached(
+                "SELECT COALESCE(last_ts, 0), COALESCE(last_msg_id, '')
+                 FROM conversations WHERE id = ?1",
+            )
+            .and_then(|mut st| {
+                st.query_row(rusqlite::params![id], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+            })
+            .ok();
+
+        if let Some((last_ts, last_mid_db)) = existing {
+            let last_num = last_mid_db
+                .trim()
+                .parse::<i64>()
+                .ok()
+                .filter(|&n| n > 0)
+                .unwrap_or(0);
+            let stale_by_id = wm_num > 0 && last_num > 0 && wm_num < last_num;
+            let stale_by_ts = wm_ts.is_some_and(|t| last_ts > 0 && t < last_ts);
+            if stale_by_id || stale_by_ts {
+                if let Some(t) = wm_ts.filter(|&t| t > 0) {
+                    let _ = conn.execute(
+                        "UPDATE conversations SET
+                            last_seen_ts = MAX(COALESCE(last_seen_ts, 0), ?2),
+                            updated_at = ?3
+                         WHERE id = ?1",
+                        rusqlite::params![id, t, now],
+                    );
+                }
+                return false;
+            }
+        } else {
+            let _ = conn.execute(
+                "INSERT INTO conversations (id, updated_at) VALUES (?1, ?2)
+                 ON CONFLICT(id) DO NOTHING",
+                rusqlite::params![id, now],
+            );
+        }
+
+        let fallback_ts = wm_ts.filter(|&t| t > 0).unwrap_or(now_ms);
+        let _ = conn.execute(
+            "UPDATE conversations SET
+                unread = 0,
+                last_seen_ts = MAX(COALESCE(last_seen_ts, 0), CASE WHEN last_ts > 0 THEN last_ts ELSE ?3 END),
+                last_seen_msg_id = CASE
+                    WHEN trim(?4) != '' AND trim(?4) != '0' THEN ?4
+                    WHEN trim(last_msg_id) != '' THEN last_msg_id
+                    ELSE last_seen_msg_id
+                END,
+                updated_at = ?2
+             WHERE id = ?1",
+            rusqlite::params![id, now, fallback_ts, wm_id],
+        );
+        true
     }
 
     /// Thông tin tin nhắn gần nhất để đóng gói `msgInfos` gửi `/api/message|group/seenv2`
@@ -11607,6 +11763,33 @@ mod tests {
         assert_eq!(
             senders.get("g9"),
             Some(&(false, "Lan Anh".to_string()))
+        );
+    }
+
+    #[test]
+    fn threads_with_my_messages_uses_partial_covering_index() {
+        let dir = TempDir::new("me_active_thread_idx");
+        let db = Db::open(&dir.0).expect("open");
+        db.cache_message("t_me", "me", "Me", "hi", 1000, Some("m1"), None, "webchat", "");
+        db.cache_message("t_them", "them", "Other", "yo", 1001, Some("m2"), None, "webchat", "");
+        let mine = db.threads_with_my_messages();
+        assert!(mine.contains("t_me"));
+        assert!(!mine.contains("t_them"));
+
+        let plan: Vec<String> = db
+            .with_read(|conn| {
+                let mut st = conn
+                    .prepare(
+                        "EXPLAIN QUERY PLAN SELECT DISTINCT thread_id FROM messages WHERE direction = 'me' AND COALESCE(trashed, 0) = 0",
+                    )
+                    .expect("prepare");
+                let rows = st.query_map([], |r| r.get::<_, String>(3)).expect("query");
+                rows.flatten().collect()
+            })
+            .expect("explain");
+        assert!(
+            plan.iter().any(|line| line.contains("idx_messages_me_active_thread")),
+            "truy vấn threads_with_my_messages phải dùng partial covering index idx_messages_me_active_thread, nhận được: {plan:?}"
         );
     }
 }

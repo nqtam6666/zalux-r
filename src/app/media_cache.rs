@@ -491,6 +491,36 @@ pub fn decode_bytes_to_render_image_sized(
     target_w: u32,
     rotate_deg: u32,
 ) -> Option<Arc<RenderImage>> {
+    decode_bytes_to_render_image_sized_inner(bytes, target_w, rotate_deg, false)
+}
+
+/// Giải mã ảnh đại diện thành hình vuông 1:1 (cắt giữa nếu ảnh gốc không vuông) trước khi thu nhỏ
+/// về `target_w × target_w`. Trong GPUI, `overflow_hidden` chỉ cắt hình chữ nhật còn `ObjectFit::Cover`
+/// căn góc trên-trái nên ảnh không vuông với `rounded_full()` sẽ bị mất bo góc dưới/phải và lệch khung.
+pub fn decode_avatar_bytes_to_render_image_sized(
+    bytes: &[u8],
+    target_w: u32,
+) -> Option<Arc<RenderImage>> {
+    decode_bytes_to_render_image_sized_inner(bytes, target_w, 0, true)
+}
+
+fn center_crop_rgba_to_square(rgba: RgbaImage) -> RgbaImage {
+    let (w, h) = rgba.dimensions();
+    if w == h || w == 0 || h == 0 {
+        return rgba;
+    }
+    let side = w.min(h);
+    let x = (w - side) / 2;
+    let y = (h - side) / 2;
+    image::imageops::crop_imm(&rgba, x, y, side, side).to_image()
+}
+
+fn decode_bytes_to_render_image_sized_inner(
+    bytes: &[u8],
+    target_w: u32,
+    rotate_deg: u32,
+    square_crop: bool,
+) -> Option<Arc<RenderImage>> {
     if rotate_deg % 360 == 0 && bytes.len() >= 6 && (&bytes[..6] == b"GIF89a" || &bytes[..6] == b"GIF87a") {
         use image::AnimationDecoder as _;
         if let Ok(dec) = image::codecs::gif::GifDecoder::new(std::io::Cursor::new(bytes)) {
@@ -501,6 +531,9 @@ pub fn decode_bytes_to_render_image_sized(
                 // Animation động chỉ chạy riêng cho ĐÚNG 1 ô đang rê chuột qua `request_gif_hover_frames`.
                 if let Some(first) = dec.into_frames().flatten().next() {
                     let mut rgba = first.into_buffer();
+                    if square_crop {
+                        rgba = center_crop_rgba_to_square(rgba);
+                    }
                     if rgba.width() > target_w {
                         let nw = target_w;
                         let nh = ((rgba.height() as u64 * nw as u64) / (rgba.width().max(1) as u64))
@@ -565,6 +598,19 @@ pub fn decode_bytes_to_render_image_sized(
         180 => dyn_img.rotate180(),
         270 => dyn_img.rotate270(),
         _ => dyn_img,
+    };
+    let dyn_img = if square_crop {
+        let (iw, ih) = (dyn_img.width(), dyn_img.height());
+        if iw != ih && iw > 0 && ih > 0 {
+            let side = iw.min(ih);
+            let x = (iw - side) / 2;
+            let y = (ih - side) / 2;
+            dyn_img.crop_imm(x, y, side, side)
+        } else {
+            dyn_img
+        }
+    } else {
+        dyn_img
     };
     let (iw, ih) = (dyn_img.width(), dyn_img.height());
     let dyn_img = if target_w == 0 {
@@ -682,10 +728,24 @@ fn pool_for_width(width: u32) -> Pool {
 
 /// Tra nhanh ảnh đã có sẵn trong RAM cache theo key `(src, width, rotate_deg)`.
 pub fn get_cached(src: &str, width: u32, rotate_deg: u32) -> Option<Arc<RenderImage>> {
+    get_cached_inner(src, width, rotate_deg, false)
+}
+
+/// Tra nhanh ảnh đại diện (đã cắt vuông 1:1) trong RAM cache.
+pub fn get_cached_avatar(src: &str, width: u32) -> Option<Arc<RenderImage>> {
+    get_cached_inner(src, width, 0, true)
+}
+
+fn get_cached_inner(
+    src: &str,
+    width: u32,
+    rotate_deg: u32,
+    square_crop: bool,
+) -> Option<Arc<RenderImage>> {
     if src.is_empty() {
         return None;
     }
-    let key = make_key(src, width, rotate_deg);
+    let key = make_key(src, width, rotate_deg, square_crop);
     let pool = pool_for_width(width);
     let t = next_tick();
     if let Ok(mut g) = cache().lock() {
@@ -697,7 +757,12 @@ pub fn get_cached(src: &str, width: u32, rotate_deg: u32) -> Option<Arc<RenderIm
     if let Some(rest) = src.strip_prefix("data:image/") {
         if let Some((_, b64)) = rest.split_once(";base64,") {
             if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) {
-                if let Some(img) = decode_bytes_to_render_image(&bytes, rotate_deg) {
+                let decoded = if square_crop {
+                    decode_avatar_bytes_to_render_image_sized(&bytes, width)
+                } else {
+                    decode_bytes_to_render_image(&bytes, rotate_deg)
+                };
+                if let Some(img) = decoded {
                     let mut dropped = Vec::new();
                     if let Ok(mut g) = cache().lock() {
                         g.pool_mut(pool).insert(key, img.clone(), t, &mut dropped);
@@ -719,13 +784,32 @@ pub fn request_image(
     rotate_deg: u32,
     on_ready: impl FnOnce(String) + Send + 'static,
 ) -> Option<Arc<RenderImage>> {
+    request_image_inner(src, width, rotate_deg, false, on_ready)
+}
+
+/// Đảm bảo ảnh đại diện được tải & cắt vuông 1:1 bất đồng bộ trên Tokio pool.
+pub fn request_avatar_image(
+    src: String,
+    width: u32,
+    on_ready: impl FnOnce(String) + Send + 'static,
+) -> Option<Arc<RenderImage>> {
+    request_image_inner(src, width, 0, true, on_ready)
+}
+
+fn request_image_inner(
+    src: String,
+    width: u32,
+    rotate_deg: u32,
+    square_crop: bool,
+    on_ready: impl FnOnce(String) + Send + 'static,
+) -> Option<Arc<RenderImage>> {
     if src.is_empty() {
         return None;
     }
-    if let Some(hit) = get_cached(&src, width, rotate_deg) {
+    if let Some(hit) = get_cached_inner(&src, width, rotate_deg, square_crop) {
         return Some(hit);
     }
-    let key = make_key(&src, width, rotate_deg);
+    let key = make_key(&src, width, rotate_deg, square_crop);
     let pool = pool_for_width(width);
     let t = next_tick();
     {
@@ -762,7 +846,7 @@ pub fn request_image(
         }
         let decoded = match bytes {
             Some(b) => tokio::task::spawn_blocking(move || {
-                decode_bytes_to_render_image_sized(&b, width, rotate_deg)
+                decode_bytes_to_render_image_sized_inner(&b, width, rotate_deg, square_crop)
             })
             .await
             .ok()
@@ -1293,7 +1377,7 @@ async fn fetch_raw_bytes(src: &str, width: u32) -> Option<Vec<u8>> {
     tokio::fs::read(path).await.ok()
 }
 
-fn make_key(src: &str, width: u32, rotate_deg: u32) -> String {
+fn make_key(src: &str, width: u32, rotate_deg: u32, square_crop: bool) -> String {
     // Dùng `api::img_cache_key` để bỏ tham số chữ ký tạm (`?t=`, `?key=`, `?sig=`),
     // đồng thời giữ nguyên `width == 0` -> `#orig` tách biệt hoàn toàn với preview `#m`/`#s`.
     let norm = if src.starts_with("http://") || src.starts_with("https://") {
@@ -1302,7 +1386,8 @@ fn make_key(src: &str, width: u32, rotate_deg: u32) -> String {
         let bucket = api::img_bucket(width);
         format!("{bucket}:{src}")
     };
-    format!("{}:{norm}", rotate_deg % 360)
+    let prefix = if square_crop { "sq:" } else { "" };
+    format!("{prefix}{}:{norm}", rotate_deg % 360)
 }
 
 #[cfg(test)]
@@ -1367,5 +1452,59 @@ mod tests {
             total <= MAX_ANIM_GIF_BYTES + 2 * 1024 * 1024,
             "animated GIF bytes ({total}) exceeded budget ({MAX_ANIM_GIF_BYTES})"
         );
+    }
+
+    #[test]
+    fn decode_avatar_center_crops_portrait_and_landscape_to_square() {
+        use image::ImageEncoder as _;
+
+        // Portrait 200x400: top 100px black, middle 200px red, bottom 100px blue.
+        let mut portrait = RgbaImage::new(200, 400);
+        for y in 0..400u32 {
+            let px = if y < 100 {
+                image::Rgba([0, 0, 0, 255])
+            } else if y < 300 {
+                image::Rgba([220, 40, 30, 255])
+            } else {
+                image::Rgba([20, 60, 220, 255])
+            };
+            for x in 0..200u32 {
+                portrait.put_pixel(x, y, px);
+            }
+        }
+        let mut png_p = Vec::new();
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut png_p,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::NoFilter,
+        )
+        .write_image(&portrait, 200, 400, image::ExtendedColorType::Rgba8)
+        .unwrap();
+
+        let av_p = decode_avatar_bytes_to_render_image_sized(&png_p, 128).expect("decode portrait avatar");
+        let sz_p = av_p.size(0);
+        assert_eq!(sz_p.width.0 as u32, 128);
+        assert_eq!(sz_p.height.0 as u32, 128);
+        // Center pixel in BGRA must be the middle red band (R=220 -> byte[2], B=30 -> byte[0]).
+        let bytes = av_p.as_bytes(0).expect("bgra bytes");
+        let center_off = ((64 * 128) + 64) * 4;
+        assert!(bytes[center_off + 2] > 180, "expected red channel from center crop");
+        assert!(bytes[center_off] < 80, "expected low blue channel from center crop");
+
+        // Landscape 400x200 must also become 128x128 square.
+        let landscape = RgbaImage::from_pixel(400, 200, image::Rgba([40, 180, 90, 255]));
+        let mut png_l = Vec::new();
+        image::codecs::png::PngEncoder::new_with_quality(
+            &mut png_l,
+            image::codecs::png::CompressionType::Fast,
+            image::codecs::png::FilterType::NoFilter,
+        )
+        .write_image(&landscape, 400, 200, image::ExtendedColorType::Rgba8)
+        .unwrap();
+
+        let av_l = decode_avatar_bytes_to_render_image_sized(&png_l, 128).expect("decode landscape avatar");
+        let sz_l = av_l.size(0);
+        assert_eq!(sz_l.width.0 as u32, 128);
+        assert_eq!(sz_l.height.0 as u32, 128);
     }
 }

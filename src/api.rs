@@ -99,6 +99,8 @@ pub struct Thread {
     pub archived: bool,
     /// Tin cuối là do mình gửi (`"Bạn: ..."`).
     pub last_mine: bool,
+    /// Hội thoại đã từng có ít nhất 1 tin nhắn do mình gửi (tự thoát khỏi mục "Người lạ").
+    pub has_my_msg: bool,
     /// Tên người gửi tin cuối (nhóm: `"{Tên}: ..."`).
     pub last_sender: String,
     /// Các ID thẻ phân loại (`convlabel/get`) gắn cho hội thoại này.
@@ -782,6 +784,7 @@ pub fn threads_local_instant() -> Vec<Thread> {
         .map(|r| r.id.clone())
         .collect();
     let (previews, sender_meta) = core().db.latest_preview_and_sender_batch(&ids, &names);
+    let my_msg_threads = core().db.threads_with_my_messages();
     if let Some(cloud_id) = convs
         .iter()
         .find(|r| r.conv_type == "cloud" && !r.id.trim().is_empty())
@@ -851,6 +854,7 @@ pub fn threads_local_instant() -> Vec<Thread> {
                 .get(&r.id)
                 .cloned()
                 .unwrap_or((false, String::new()));
+            let has_my_msg = last_mine || my_msg_threads.contains(&r.id);
             Thread {
                 id: r.id,
                 name,
@@ -871,6 +875,7 @@ pub fn threads_local_instant() -> Vec<Thread> {
                 hidden: r.hidden,
                 archived: false,
                 last_mine,
+                has_my_msg,
                 last_sender,
                 label_ids: Vec::new(),
                 member: r.member_count,
@@ -3064,6 +3069,16 @@ pub async fn clear_unread_local(tid: &str) {
     core().mark_thread_read(tid);
 }
 
+/// Chỉ xoá số chưa đọc cục bộ khi `msg_ts` đạt mốc tin mới nhất trong SQLite,
+/// tránh replay tin cũ của chính mình xoá nhầm unread của các tin mới hơn.
+pub async fn clear_unread_local_if_latest(tid: &str, msg_ts: i64) {
+    let tid = tid.to_string();
+    let _ = tokio::task::spawn_blocking(move || {
+        core().db.mark_thread_read_if_latest(&tid, msg_ts);
+    })
+    .await;
+}
+
 pub async fn typing(tid: &str) {
     if crate::system::window_state::settings().hide_typing {
         return;
@@ -4710,6 +4725,7 @@ fn thread_from_value(v: &Value, pin_ids: &[String], mute_ids: &[String]) -> Thre
         hidden: bool_of(v, "hidden"),
         archived: bool_of(v, "archived"),
         last_mine: bool_of(v, "lastMine"),
+        has_my_msg: bool_of(v, "hasMyMsg") || bool_of(v, "lastMine"),
         last_sender: str_of(v, "lastSender"),
         label_ids: Vec::new(),
         last_ts: num_of(v, "lastTs"),
@@ -4743,6 +4759,7 @@ pub struct MeProfile {
     pub global: String,
     pub name: String,
     pub avatar: String,
+    pub full_avatar: String,
     pub status: String,
     pub cover: String,
     pub gender: i64,
@@ -4758,6 +4775,7 @@ pub fn me_profile_from(v: &Value) -> MeProfile {
         global: str_of(v, "global"),
         name: str_of(v, "name"),
         avatar: str_of(v, "avatar"),
+        full_avatar: str_of(v, "full_avatar"),
         status: str_of(v, "status"),
         cover: str_of(v, "cover"),
         gender: num_of(v, "gender"),
@@ -4805,6 +4823,7 @@ pub struct UserProfileDetail {
     pub name: String,
     pub zalo_name: String,
     pub avatar: String,
+    pub full_avatar: String,
     pub cover: String,
     pub status: String,
     pub sdob: String,
@@ -4825,6 +4844,7 @@ fn user_profile_from(v: &Value) -> UserProfileDetail {
         name: str_of(v, "name"),
         zalo_name: str_of(v, "zalo_name"),
         avatar: str_of(v, "avatar"),
+        full_avatar: str_of(v, "full_avatar"),
         cover: str_of(v, "cover"),
         status: str_of(v, "status"),
         sdob: str_of(v, "sdob"),
@@ -4925,6 +4945,55 @@ pub fn save_notif_read_state(seen_ts: i64, read_ids: &std::collections::HashSet<
         if let Some(json) = json_opt {
             core().db.set_setting("notifs_read_ids", &json);
         }
+    });
+}
+
+/// Đọc danh sách hội thoại "Tìm gần đây" bền vững của tài khoản hiện tại từ SQLite `settings`.
+pub fn load_recent_searches() -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(raw) = core().db.setting("recent_searches") else {
+        return out;
+    };
+    if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+        for id in list {
+            let clean = id.trim();
+            if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+                out.push(clean.to_string());
+                if out.len() >= 10 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+static RECENT_SEARCHES_SAVE_SEQ: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+/// Lưu bền vững danh sách "Tìm gần đây" (tối đa 10 mục) vào SQLite `settings` trên luồng nền.
+/// Dùng sequence guard đơn điệu để các thao tác xoá/cập nhật liên tiếp không ghi đè ngược thứ tự.
+pub fn save_recent_searches(ids: &[String]) {
+    let trimmed: Vec<String> = ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(10)
+        .collect();
+    let Ok(json) = serde_json::to_string(&trimmed) else {
+        return;
+    };
+    let seq = RECENT_SEARCHES_SAVE_SEQ
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+        .wrapping_add(1);
+    let expected_gen = current_session_gen();
+    crate::app::tokio_rt().spawn_blocking(move || {
+        if current_session_gen() != expected_gen
+            || RECENT_SEARCHES_SAVE_SEQ.load(std::sync::atomic::Ordering::SeqCst) != seq
+        {
+            return;
+        }
+        core().db.set_setting("recent_searches", &json);
     });
 }
 
