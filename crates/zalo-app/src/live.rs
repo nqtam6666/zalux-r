@@ -777,6 +777,15 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
         eprintln!(
             "[wsdbg] cmd={cmd} sub={sub} keys={keys:?} msgs={msgs} groupMsgs={group_msgs} pageMsgs={page_msgs} more={more} {shape}"
         );
+        if cmd == 603 || data.and_then(|d| d.get("controls")).is_some() || data.and_then(|d| d.get("groupEvents")).is_some() {
+            let preview: String = data
+                .map(|d| d.to_string())
+                .unwrap_or_default()
+                .chars()
+                .take(420)
+                .collect();
+            eprintln!("[wsdbg-detail] cmd={cmd} sub={sub} data={preview}");
+        }
     }
     let Some(data) = v.get("data") else {
         return;
@@ -807,22 +816,17 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
     if ws_cmd == 617 {
         core.emit("friends-changed", json!({ "source": "ws_617" }));
     }
-    // Sự kiện nhóm realtime qua WS (cmd 603: đổi tên nhóm, đổi mô tả nhóm, đổi ảnh nhóm, cài đặt nhóm).
+    // Sự kiện nhóm realtime qua WS (cmd 603: thêm/xóa thành viên, rời nhóm, đổi tên/mô tả/ảnh nhóm, cài đặt nhóm).
     if ws_cmd == 603 {
-        if let Some((gid, gname, gdesc, gavt)) = extract_group_event(data) {
-            if !gname.is_empty() || !gavt.is_empty() {
-                core.db.remember_group(&gid, &gname, &gavt, 0);
+        if let Some(ev) = parse_group_event(data) {
+            dispatch_group_event(core, &effective_me_uid, &ev, "ws_603");
+        }
+    }
+    if let Some(arr) = data.get("groupEvents").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(ev) = parse_group_event(item) {
+                dispatch_group_event(core, &effective_me_uid, &ev, "group_events");
             }
-            core.emit(
-                "group-changed",
-                json!({
-                    "group_id": gid,
-                    "name": gname,
-                    "desc": gdesc,
-                    "avatar": gavt,
-                    "source": "ws_603",
-                }),
-            );
         }
     }
     // Sự kiện đồng bộ Cloud / My Documents realtime qua WS (cmd 620 `CLOUD.PUSH`: add/remove/del_thread/temp).
@@ -879,20 +883,8 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 );
                 continue;
             }
-            if let Some((gid, gname, gdesc, gavt)) = extract_group_event(content) {
-                if !gname.is_empty() || !gavt.is_empty() {
-                    core.db.remember_group(&gid, &gname, &gavt, 0);
-                }
-                core.emit(
-                    "group-changed",
-                    json!({
-                        "group_id": gid,
-                        "name": gname,
-                        "desc": gdesc,
-                        "avatar": gavt,
-                        "source": act_type,
-                    }),
-                );
+            if let Some(ev) = parse_group_event(content) {
+                dispatch_group_event(core, &effective_me_uid, &ev, act_type);
                 continue;
             }
             if act_type.contains("friend")
@@ -1908,14 +1900,28 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
     }
 }
 
-/// Nhận diện sự kiện cập nhật nhóm realtime (cmd 603 hoặc `controls[]`: đổi tên, đổi mô tả `desc`, đổi ảnh).
-/// Trả về `(group_id, name, desc, avatar)` nếu trích xuất được `group_id` hợp lệ.
-fn extract_group_event(node: &Value) -> Option<(String, String, String, String)> {
-    let act = node
+#[derive(Debug, Clone)]
+struct ParsedGroupEvent {
+    group_id: String,
+    act: String,
+    name: String,
+    desc: String,
+    avatar: String,
+    total_member: i64,
+    source_id: String,
+    update_members: Vec<(String, String)>,
+    ts: i64,
+}
+
+/// Nhận diện sự kiện nhóm realtime (cmd 603, `groupEvents[]`, `controls[]`: thêm/xóa thành viên,
+/// rời nhóm, đổi tên, đổi mô tả `desc`, đổi ảnh đại diện, bổ nhiệm phó nhóm, cài đặt nhóm…).
+fn parse_group_event(node: &Value) -> Option<ParsedGroupEvent> {
+    let outer_act = node
         .get("act_type")
         .or_else(|| node.get("act"))
         .and_then(Value::as_str)
         .unwrap_or("")
+        .trim()
         .to_ascii_lowercase();
     let parsed_data = node
         .get("data")
@@ -1925,6 +1931,24 @@ fn extract_group_event(node: &Value) -> Option<(String, String, String, String)>
                 .or_else(|| Some(x.clone()))
         })
         .unwrap_or(Value::Null);
+    let inner_act = parsed_data
+        .get("act")
+        .or_else(|| parsed_data.get("act_type"))
+        .or_else(|| parsed_data.get("type"))
+        .and_then(|v| match v {
+            Value::String(s) => Some(s.trim().to_ascii_lowercase()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        })
+        .unwrap_or_default();
+    let act = if !inner_act.is_empty() && inner_act != "group_event" {
+        inner_act
+    } else if !outer_act.is_empty() {
+        outer_act
+    } else {
+        String::new()
+    };
+
     let raw_gid = {
         let a = id_str(
             parsed_data
@@ -1946,18 +1970,74 @@ fn extract_group_event(node: &Value) -> Option<(String, String, String, String)>
     if gid.is_empty() || gid == "0" {
         return None;
     }
+
+    let mut update_members: Vec<(String, String)> = Vec::new();
+    for src in [&parsed_data, node] {
+        for key in ["updateMembers", "members", "memList"] {
+            if let Some(arr) = src.get(key).and_then(Value::as_array) {
+                for m in arr {
+                    let uid = id_str(
+                        m.get("id")
+                            .or_else(|| m.get("uid"))
+                            .or_else(|| m.get("userId")),
+                    );
+                    let dname = m
+                        .get("dName")
+                        .or_else(|| m.get("displayName"))
+                        .or_else(|| m.get("zaloName"))
+                        .or_else(|| m.get("name"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if !uid.is_empty() || !dname.is_empty() {
+                        if !update_members.iter().any(|(u, _)| !uid.is_empty() && u == &uid) {
+                            update_members.push((uid, dname));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let is_known_group_act = matches!(
+        act.as_str(),
+        "group_event"
+            | "update_group"
+            | "join"
+            | "join_appr"
+            | "add_member"
+            | "remove_member"
+            | "leave"
+            | "update"
+            | "update_avatar"
+            | "update_settings"
+            | "add_admin"
+            | "remove_admin"
+            | "change_owner"
+            | "new_link"
+            | "block_member"
+            | "unblock_member"
+            | "destroy"
+    ) || act.contains("group")
+        || act.contains("member")
+        || act.contains("admin");
+
     let has_group_meta = parsed_data.get("groupName").is_some()
         || parsed_data.get("gname").is_some()
         || parsed_data.get("desc").is_some()
         || parsed_data.get("gdesc").is_some()
         || parsed_data.get("avt").is_some()
         || parsed_data.get("fullAvt").is_some()
+        || parsed_data.get("totalMember").is_some()
         || node.get("groupName").is_some()
         || node.get("desc").is_some()
-        || act.contains("group");
+        || !update_members.is_empty()
+        || is_known_group_act;
     if !has_group_meta {
         return None;
     }
+
     let name = parsed_data
         .get("groupName")
         .or_else(|| parsed_data.get("gname"))
@@ -1986,7 +2066,224 @@ fn extract_group_event(node: &Value) -> Option<(String, String, String, String)>
         .unwrap_or("")
         .trim()
         .to_string();
-    Some((gid, name, desc, avatar))
+    let total_member = parsed_data
+        .get("totalMember")
+        .or_else(|| parsed_data.get("total"))
+        .or_else(|| node.get("totalMember"))
+        .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
+        .unwrap_or(0);
+    let source_id = {
+        let a = id_str(
+            parsed_data
+                .get("sourceId")
+                .or_else(|| parsed_data.get("creatorId"))
+                .or_else(|| parsed_data.get("actorId")),
+        );
+        if !a.is_empty() {
+            a
+        } else {
+            id_str(node.get("sourceId").or_else(|| node.get("creatorId")))
+        }
+    };
+    let ts = parsed_data
+        .get("time")
+        .or_else(|| parsed_data.get("ts"))
+        .or_else(|| node.get("time"))
+        .or_else(|| node.get("ts"))
+        .and_then(|x| x.as_i64().or_else(|| x.as_str()?.parse().ok()))
+        .filter(|&v| v > 0)
+        .unwrap_or_else(|| now_ms() as i64);
+
+    Some(ParsedGroupEvent {
+        group_id: gid,
+        act,
+        name,
+        desc,
+        avatar,
+        total_member,
+        source_id,
+        update_members,
+        ts,
+    })
+}
+
+fn dispatch_group_event(
+    core: &AppCore,
+    effective_me_uid: &str,
+    ev: &ParsedGroupEvent,
+    source: &str,
+) {
+    if !ev.name.is_empty() || !ev.avatar.is_empty() || ev.total_member > 0 {
+        core.db
+            .remember_group(&ev.group_id, &ev.name, &ev.avatar, ev.total_member);
+    }
+    core.db.merge_group_ids(std::slice::from_ref(&ev.group_id));
+
+    let names_map = core.db.user_names();
+    let is_me_actor = !ev.source_id.is_empty()
+        && (ev.source_id == "0"
+            || (!effective_me_uid.is_empty() && ev.source_id == effective_me_uid));
+    let actor = if is_me_actor {
+        "bạn".to_string()
+    } else if !ev.source_id.is_empty() {
+        names_map
+            .get(&ev.source_id)
+            .filter(|s| !s.trim().is_empty())
+            .cloned()
+            .unwrap_or_else(|| "Quản trị viên".to_string())
+    } else {
+        "Quản trị viên".to_string()
+    };
+    let actor_cap = if is_me_actor {
+        "Bạn".to_string()
+    } else {
+        actor.clone()
+    };
+    let member_list = ev
+        .update_members
+        .iter()
+        .filter_map(|(uid, dn)| {
+            if !dn.trim().is_empty() {
+                Some(dn.trim().to_string())
+            } else if !uid.is_empty() {
+                if !effective_me_uid.is_empty() && uid == effective_me_uid {
+                    Some("Bạn".to_string())
+                } else {
+                    names_map
+                        .get(uid)
+                        .filter(|s| !s.trim().is_empty())
+                        .cloned()
+                }
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+
+    let notice_text: Option<String> = match ev.act.as_str() {
+        "remove_member" => Some(if member_list.is_empty() {
+            format!("{actor_cap} đã xóa một thành viên khỏi nhóm.")
+        } else {
+            format!("{member_list} được {actor} xóa khỏi nhóm.")
+        }),
+        "leave" => Some(if member_list.is_empty() {
+            format!("{actor_cap} đã rời khỏi nhóm.")
+        } else {
+            format!("{member_list} đã rời khỏi nhóm.")
+        }),
+        "join" | "add_member" | "join_appr" => Some(if member_list.is_empty() {
+            format!("{actor_cap} vừa thêm thành viên vào nhóm.")
+        } else if !ev.source_id.is_empty()
+            && !ev.update_members.iter().any(|(u, _)| u == &ev.source_id)
+        {
+            format!("{member_list} được {actor} thêm vào nhóm.")
+        } else {
+            format!("{member_list} đã tham gia nhóm.")
+        }),
+        "add_admin" => Some(if member_list.is_empty() {
+            format!("{actor_cap} đã bổ nhiệm phó nhóm.")
+        } else {
+            format!("{actor_cap} đã bổ nhiệm {member_list} làm phó nhóm.")
+        }),
+        "remove_admin" => Some(if member_list.is_empty() {
+            format!("{actor_cap} đã gỡ quyền phó nhóm.")
+        } else {
+            format!("{actor_cap} đã gỡ quyền phó nhóm của {member_list}.")
+        }),
+        "change_owner" => Some(if member_list.is_empty() {
+            "Nhóm đã thay đổi trưởng nhóm.".to_string()
+        } else {
+            format!("{member_list} đã trở thành trưởng nhóm mới.")
+        }),
+        "update_avatar" => Some(format!("{actor_cap} đã đổi ảnh đại diện nhóm.")),
+        "update" | "update_group" => {
+            if !ev.name.is_empty() {
+                Some(format!("{actor_cap} đã đổi tên nhóm thành \"{}\".", ev.name))
+            } else if !ev.avatar.is_empty() {
+                Some(format!("{actor_cap} đã đổi ảnh đại diện nhóm."))
+            } else if !ev.desc.is_empty() {
+                Some(format!("{actor_cap} đã cập nhật mô tả nhóm."))
+            } else {
+                None
+            }
+        }
+        "new_link" => Some(format!("{actor_cap} đã cập nhật link tham gia nhóm.")),
+        "update_settings" => Some(format!("{actor_cap} đã cập nhật cài đặt nhóm.")),
+        "block_member" => Some(if member_list.is_empty() {
+            format!("{actor_cap} đã chặn một thành viên khỏi nhóm.")
+        } else {
+            format!("{member_list} đã bị {actor} chặn khỏi nhóm.")
+        }),
+        "destroy" => Some("Nhóm đã bị giải tán.".to_string()),
+        _ => None,
+    };
+
+    if let Some(txt) = notice_text {
+        let mid = format!("ge-{}-{}-{}", ev.group_id, ev.act, ev.ts);
+        let content_json = json!({
+            "act": ev.act,
+            "groupId": ev.group_id,
+            "groupName": ev.name,
+            "desc": ev.desc,
+            "sourceId": ev.source_id,
+            "totalMember": ev.total_member,
+        })
+        .to_string();
+        let inserted = core.db.cache_message_with_uid(
+            &ev.group_id,
+            is_me_actor,
+            &actor_cap,
+            &ev.source_id,
+            &txt,
+            ev.ts,
+            Some(&mid),
+            Some(&mid),
+            "group.event",
+            &content_json,
+        );
+        if inserted {
+            core.db.update_conversation_last(
+                &ev.group_id,
+                &ev.name,
+                &txt,
+                "group.event",
+                ev.ts,
+                &mid,
+                &mid,
+            );
+            core.emit(
+                "chat-event",
+                json!({
+                    "type": "message",
+                    "thread_id": ev.group_id,
+                    "from": if is_me_actor { "me" } else { "them" },
+                    "text": txt,
+                    "sender": actor_cap,
+                    "senderUid": ev.source_id,
+                    "ts": ev.ts,
+                    "msg_type": "group.event",
+                    "content": content_json,
+                    "msgId": mid,
+                    "cliMsgId": mid,
+                    "is_group": true,
+                }),
+            );
+        }
+    }
+
+    core.emit(
+        "group-changed",
+        json!({
+            "group_id": ev.group_id,
+            "name": ev.name,
+            "desc": ev.desc,
+            "avatar": ev.avatar,
+            "total": ev.total_member,
+            "act": ev.act,
+            "source": source,
+        }),
+    );
 }
 
 /// Nhận diện gói điều khiển đổi/xoá tên gợi nhớ (`alias`) từ điện thoại hoặc thiết bị khác.
@@ -3414,14 +3711,39 @@ mod tests {
             "cmd": 603,
             "subCmd": 0,
             "data": {
-                "data": r#"{"groupId":"888999000111","groupName":"Test Đổi Tên","desc":"Nhóm trao đổi"}"#
+                "data": r#"{"act":"update","groupId":"888999000111","groupName":"Test Đổi Tên","desc":"Nhóm trao đổi","totalMember":3,"sourceId":"me1","time":1700000100000}"#
             }
         });
         dispatch_chat(&core, "me1", &pkt);
-        let (ev, payload) = rx.try_recv().expect("cmd 603 phải emit group-changed");
-        assert_eq!(ev, "group-changed");
-        assert_eq!(payload["group_id"], "888999000111");
-        assert_eq!(payload["name"], "Test Đổi Tên");
-        assert_eq!(payload["desc"], "Nhóm trao đổi");
+        let (ev1, p1) = rx.try_recv().expect("cmd 603 update phải emit chat-event");
+        assert_eq!(ev1, "chat-event");
+        assert_eq!(p1["msg_type"], "group.event");
+        assert!(p1["text"].as_str().unwrap_or("").contains("Test Đổi Tên"));
+        let (ev2, p2) = rx.try_recv().expect("cmd 603 phải emit group-changed");
+        assert_eq!(ev2, "group-changed");
+        assert_eq!(p2["group_id"], "888999000111");
+        assert_eq!(p2["name"], "Test Đổi Tên");
+        assert_eq!(p2["desc"], "Nhóm trao đổi");
+        assert_eq!(p2["total"], 3);
+    }
+
+    #[test]
+    fn group_event_remove_member_emits_notice_and_updates_total() {
+        let (core, mut rx, _dir) = core_with_events();
+        let pkt = json!({
+            "cmd": 603,
+            "subCmd": 0,
+            "data": {
+                "data": r#"{"act":"remove_member","groupId":"888999000111","sourceId":"me1","totalMember":2,"time":1700000200000,"updateMembers":[{"id":"u99","dName":"Anh Tú Atus"}]}"#
+            }
+        });
+        dispatch_chat(&core, "me1", &pkt);
+        let (ev1, p1) = rx.try_recv().expect("remove_member phải emit notice group.event");
+        assert_eq!(ev1, "chat-event");
+        assert_eq!(p1["msg_type"], "group.event");
+        assert_eq!(p1["text"], "Anh Tú Atus được bạn xóa khỏi nhóm.");
+        let (ev2, p2) = rx.try_recv().expect("remove_member phải emit group-changed");
+        assert_eq!(ev2, "group-changed");
+        assert_eq!(p2["total"], 2);
     }
 }

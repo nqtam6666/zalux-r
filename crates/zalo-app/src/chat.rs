@@ -7049,11 +7049,23 @@ fn normalize_group_info(raw: &Value, group_id: &str) -> Value {
         .get("desc")
         .or_else(|| info.get("gdesc"))
         .or_else(|| info.get("description"))
+        .or_else(|| info.get("subDesc"))
+        .or_else(|| info.get("status"))
         .and_then(|x| x.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
         .unwrap_or("")
         .to_string();
+    if std::env::var_os("ZALUX_WS_DEBUG").is_some_and(|v| v == "1") {
+        let keys: Vec<&str> = info
+            .as_object()
+            .map(|o| o.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        eprintln!(
+            "[group-info] gid={group_id} name={name:?} desc={desc:?} total={total_dbg} keys={keys:?}",
+            total_dbg = info.get("totalMember").and_then(Value::as_i64).unwrap_or(-1),
+        );
+    }
     let avatar = clean_media_url(
         info.get("avt")
             .or_else(|| info.get("avatar"))

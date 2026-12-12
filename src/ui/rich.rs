@@ -162,7 +162,7 @@ fn resolve_hydrated_rich(
     (rich.clone(), RichLoad::Pending)
 }
 
-fn ensure_greeting_stickers(store: &Entity<AppStore>, cat_id: i64, cx: &mut App) -> Vec<api::StickerHit> {
+pub fn ensure_greeting_stickers(store: &Entity<AppStore>, cat_id: i64, cx: &mut App) -> Vec<api::StickerHit> {
     let mut out = Vec::new();
     let (need_hello, need_pack) = {
         if let Ok(g) = greeting_cache().read() {

@@ -28,16 +28,16 @@ use gpui_component::tooltip::Tooltip;
 use crate::api;
 use crate::app::{
     AppEvent, AppStore, MsgPreviewModalState, SideCtxMenu, SideCtxTarget, call_actions,
-    chat_actions, media_cache, social_actions,
+    chat_actions, media_actions, media_cache, social_actions,
 };
 use crate::i18n::{Lang, t};
 use crate::ui::bubbles::active_upload;
 use crate::ui::common::{
     fmt_rel_time, fmt_time, icon_btn, now_ms, presence_text, render_avatar, render_group_avatar,
-    render_inline_preview_text,
+    render_inline_preview_text, render_picker_sticker_img,
 };
 use crate::ui::icons::{IconKind, icon};
-use crate::ui::rich::extract_first_url;
+use crate::ui::rich::{ensure_greeting_stickers, extract_first_url};
 use crate::ui::rows::{Row, build_rows};
 use crate::ui::theme::{Palette, hex, hexa, palette};
 
@@ -50,6 +50,7 @@ pub use crate::ui::reaction::QUICK_REACTIONS;
 enum ChatListEntry {
     TopPad,
     LoadOlder,
+    GroupGreeting,
     Empty,
     Row(Row),
     Upload { done: i64, tot: i64 },
@@ -441,13 +442,17 @@ impl ChatPaneView {
                 let s = self.store.read(cx);
                 build_rows(&s.messages, is_group)
             };
-            let mut entries: Vec<ChatListEntry> = Vec::with_capacity(rows.len() + 4);
+            let mut entries: Vec<ChatListEntry> = Vec::with_capacity(rows.len() + 5);
             entries.push(ChatListEntry::TopPad);
             if has_older {
                 entries.push(ChatListEntry::LoadOlder);
+            } else if is_group && !loading_chat && msg_count <= 20 {
+                entries.push(ChatListEntry::GroupGreeting);
             }
             if rows.is_empty() {
-                entries.push(ChatListEntry::Empty);
+                if !is_group || loading_chat {
+                    entries.push(ChatListEntry::Empty);
+                }
             } else {
                 for r in rows {
                     entries.push(ChatListEntry::Row(r));
@@ -596,6 +601,9 @@ impl ChatPaneView {
                                 .child(older_label),
                         )
                         .into_any_element()
+                }
+                ChatListEntry::GroupGreeting => {
+                    render_group_greeting_card(&store_item, pal, lang, cx)
                 }
                 ChatListEntry::Empty => {
                     let empty_msg = if loading_chat {
@@ -2464,5 +2472,250 @@ fn render_empty_pane(
                     .child(t(lang, "Mở danh sách hội thoại", "Open conversations")),
             )
         })
+        .into_any_element()
+}
+
+/// Thẻ chào mừng đầu nhóm mới tạo (chuẩn Zalo: avatar + tên nhóm, hàng avatar thành viên + nút `+` mời thêm,
+/// nút `👋 Vẫy tay chào` gửi sticker ngay & dải 5 sticker chào gợi ý).
+fn render_group_greeting_card(
+    store: &Entity<AppStore>,
+    pal: Palette,
+    lang: Lang,
+    cx: &mut App,
+) -> AnyElement {
+    let (gid, gname, gavatar, gdesc, is_creator, members, member_avatars) = {
+        let s = store.read(cx);
+        let th = s.active_thread();
+        let gid = s.active.clone().unwrap_or_default();
+        let gname = th
+            .map(|t| t.name.clone())
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| s.group_info.name.clone());
+        let gavatar = th
+            .map(|t| t.avatar.clone())
+            .filter(|a| !a.trim().is_empty())
+            .unwrap_or_else(|| s.group_info.avatar.clone());
+        let gdesc = s.group_info.desc.trim().to_string();
+        let my_uid = if !s.my_uid.is_empty() {
+            s.my_uid.clone()
+        } else {
+            s.me.uid.clone()
+        };
+        let is_creator = !my_uid.is_empty() && s.group_info.creator_id == my_uid;
+        let members = s.group_info.members.clone();
+        let member_avatars = th
+            .map(|t| t.member_avatars.clone())
+            .filter(|a| !a.is_empty())
+            .unwrap_or_else(|| s.group_info.member_avatars.clone());
+        (gid, gname, gavatar, gdesc, is_creator, members, member_avatars)
+    };
+
+    let hello_stickers: Vec<api::StickerHit> = ensure_greeting_stickers(store, 0, cx)
+        .into_iter()
+        .take(5)
+        .collect();
+    let first_sticker = hello_stickers.first().cloned();
+
+    let mut mem_row = div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.0))
+        .pt(px(2.0));
+    if !members.is_empty() {
+        for m in members.iter().take(5) {
+            mem_row = mem_row.child(render_avatar(
+                store,
+                &m.avatar,
+                &m.name,
+                32.0,
+                false,
+                pal,
+                cx,
+            ));
+        }
+    } else {
+        for (i, av) in member_avatars.iter().take(4).enumerate() {
+            mem_row = mem_row.child(render_avatar(
+                store,
+                av,
+                &format!("M{}", i + 1),
+                32.0,
+                false,
+                pal,
+                cx,
+            ));
+        }
+    }
+    let st_inv = store.clone();
+    mem_row = mem_row.child(
+        div()
+            .id("grp-greet-invite-btn")
+            .size(px(32.0))
+            .rounded_full()
+            .bg(pal.accent_soft)
+            .border_1()
+            .border_color(hexa(0x0b7cff, 0.28))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .hover(move |s| s.bg(pal.surface3))
+            .tooltip(move |window, cx| {
+                Tooltip::new(t(lang, "Thêm thành viên", "Add members")).build(window, cx)
+            })
+            .on_click(move |_, _, cx| {
+                cx.stop_propagation();
+                st_inv.update(cx, |s, cx| {
+                    s.invite_group_open = true;
+                    cx.notify();
+                });
+            })
+            .child(icon(IconKind::UserPlus, 14.0, pal.accent_fg)),
+    );
+
+    let st_wave = store.clone();
+    let wave_stk = first_sticker.clone();
+    let wave_btn = div()
+        .id("grp-greet-wave-btn")
+        .mt(px(4.0))
+        .px(px(16.0))
+        .py(px(7.0))
+        .rounded_full()
+        .bg(pal.surface2)
+        .border_1()
+        .border_color(pal.border_strong)
+        .flex()
+        .items_center()
+        .gap(px(6.0))
+        .text_size(px(13.0))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(pal.text)
+        .cursor_pointer()
+        .hover(move |s| s.bg(pal.accent_soft).border_color(pal.accent))
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            if let Some(ref stk) = wave_stk {
+                let kind = if stk.kind > 0 { stk.kind } else { 7 };
+                media_actions::send_sticker_now(st_wave.clone(), stk.id, stk.cat_id, kind, cx);
+            } else {
+                media_actions::open_picker(st_wave.clone(), 0, cx);
+            }
+        })
+        .child("👋")
+        .child(t(lang, "Vẫy tay chào", "Wave to say hi"));
+
+    let subtitle = if !gdesc.is_empty() {
+        gdesc
+    } else if is_creator {
+        t(lang, "Bạn vừa tạo nhóm", "You created this group").to_string()
+    } else {
+        t(
+            lang,
+            "Bắt đầu chia sẻ những câu chuyện thú vị cùng nhau",
+            "Start sharing interesting stories together",
+        )
+        .to_string()
+    };
+
+    let mut card = div()
+        .w(px(388.0))
+        .max_w_full()
+        .px(px(18.0))
+        .py(px(16.0))
+        .rounded(px(16.0))
+        .bg(pal.surface)
+        .border_1()
+        .border_color(pal.border_strong)
+        .shadow_sm()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(8.0))
+        .child(render_group_avatar(
+            store,
+            &gavatar,
+            &gname,
+            &member_avatars,
+            members.len() as i64,
+            56.0,
+            pal.surface,
+            pal,
+            cx,
+        ))
+        .child(
+            div()
+                .text_size(px(15.5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(pal.text)
+                .text_center()
+                .child(if gname.is_empty() {
+                    t(lang, "Nhóm trò chuyện", "Group chat").to_string()
+                } else {
+                    gname
+                }),
+        )
+        .child(
+            div()
+                .text_size(px(12.5))
+                .text_color(pal.muted)
+                .text_center()
+                .child(subtitle),
+        )
+        .child(mem_row)
+        .child(wave_btn);
+
+    if !hello_stickers.is_empty() {
+        let mut strip = div()
+            .w_full()
+            .mt(px(4.0))
+            .px(px(6.0))
+            .py(px(6.0))
+            .rounded(px(12.0))
+            .bg(pal.surface2)
+            .border_1()
+            .border_color(pal.border)
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(4.0));
+        for (idx, stk) in hello_stickers.into_iter().enumerate() {
+            let st_s = store.clone();
+            let sid = stk.id;
+            let cid = stk.cat_id;
+            let skind = if stk.kind > 0 { stk.kind } else { 7 };
+            let key = format!("grp-greet-stk-{gid}-{idx}-{sid}");
+            let thumb = api::sticker_url(sid, 130);
+            strip = strip.child(
+                div()
+                    .id(ElementId::Name(SharedString::from(key.clone())))
+                    .flex_1()
+                    .h(px(54.0))
+                    .rounded(px(9.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(pal.surface3))
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        media_actions::send_sticker_now(st_s.clone(), sid, cid, skind, cx);
+                    })
+                    .child(render_picker_sticker_img(
+                        store, &key, sid, &thumb, 46.0, pal, cx,
+                    )),
+            );
+        }
+        card = card.child(strip);
+    }
+
+    div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(12.0))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(card)
         .into_any_element()
 }

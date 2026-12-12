@@ -595,6 +595,7 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            let gtotal = payload.get("total").and_then(|x| x.as_i64()).unwrap_or(0);
             let sess_gen = store.update(cx, |s, cx| {
                 let mut changed = false;
                 if let Some(th) = s.threads.iter_mut().find(|t| t.id == gid) {
@@ -604,6 +605,10 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                     }
                     if !gavt.is_empty() && th.avatar != gavt {
                         th.avatar = gavt.clone();
+                        changed = true;
+                    }
+                    if gtotal > 0 && th.member != gtotal {
+                        th.member = gtotal;
                         changed = true;
                     }
                 }
@@ -620,6 +625,10 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                         cached.avatar = gavt.clone();
                         changed = true;
                     }
+                    if gtotal > 0 && cached.total != gtotal {
+                        cached.total = gtotal;
+                        changed = true;
+                    }
                 }
                 if s.active.as_deref() == Some(gid.as_str()) {
                     if !gname.is_empty() && s.group_info.name != gname {
@@ -634,6 +643,10 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                         s.group_info.avatar = gavt.clone();
                         changed = true;
                     }
+                    if gtotal > 0 && s.group_info.total != gtotal {
+                        s.group_info.total = gtotal;
+                        changed = true;
+                    }
                 }
                 if changed {
                     cx.notify();
@@ -641,7 +654,7 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                 s.session_gen
             });
             // Đồng bộ nền `api::group_info` ngay (không bị chặn bởi debounce 3s của tin hệ thống)
-            // để lấy trọn vẹn tên, mô tả (`desc`), ảnh đại diện và cài đặt mới nhất từ server.
+            // để lấy trọn vẹn tên, mô tả (`desc`), ảnh đại diện, sĩ số & danh sách thành viên mới nhất.
             let store_g = store.clone();
             let gtid = gid.clone();
             cx.spawn(async move |cx: &mut AsyncApp| {
@@ -663,6 +676,9 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                         }
                         if !g.avatar.trim().is_empty() {
                             th.avatar = g.avatar.clone();
+                        }
+                        if g.total > 0 {
+                            th.member = g.total;
                         }
                     }
                     if g.members.is_empty() {
@@ -1849,6 +1865,10 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                                 }
                                 if !g.avatar.trim().is_empty() && th.avatar != g.avatar {
                                     th.avatar = g.avatar.clone();
+                                    changed = true;
+                                }
+                                if g.total > 0 && th.member != g.total {
+                                    th.member = g.total;
                                     changed = true;
                                 }
                             }
