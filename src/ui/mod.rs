@@ -68,6 +68,7 @@ pub struct RootShell {
     contact_manager: Entity<contact_manager::ContactManagerModalView>,
     lightbox: Entity<lightbox::LightboxView>,
     modals: Entity<modals::GlobalModalsView>,
+    person_alias_input: Entity<gpui_component::input::InputState>,
     pending_geom: Option<(f64, f64, bool)>,
     geom_save_seq: u64,
     last_title_unread: i64,
@@ -110,8 +111,29 @@ impl RootShell {
             cx.new(|cx| contact_manager::ContactManagerModalView::new(store.clone(), window, cx));
         let lightbox = cx.new(|cx| lightbox::LightboxView::new(store.clone(), cx));
         let modals = cx.new(|cx| modals::GlobalModalsView::new(store.clone(), window, cx));
+        let person_alias_input = cx.new(|cx| {
+            gpui_component::input::InputState::new(window, cx).placeholder("Nhập biệt danh…")
+        });
 
         let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(
+            &person_alias_input,
+            window,
+            |this, state, event: &gpui_component::input::InputEvent, _window, cx| {
+                if matches!(event, gpui_component::input::InputEvent::PressEnter { .. }) {
+                    let uid = this.store.read(cx).person_card_alias_uid.clone();
+                    if !uid.is_empty() {
+                        let val = state.read(cx).value().to_string();
+                        crate::app::social_actions::set_alias_for(
+                            this.store.clone(),
+                            uid,
+                            val,
+                            cx,
+                        );
+                    }
+                }
+            },
+        ));
         subs.push(cx.observe_window_activation(window, |_this, window, _cx| {
             system::SystemManager::set_window_focused(window.is_window_active());
         }));
@@ -236,6 +258,7 @@ impl RootShell {
             contact_manager,
             lightbox,
             modals,
+            person_alias_input,
             pending_geom: None,
             geom_save_seq: 0,
             last_title_unread: -1,
@@ -1011,8 +1034,14 @@ impl Render for RootShell {
         // --- Card hồ sơ người / nhóm (deferred 45: nổi trên Quản lý bạn bè/nhóm ở 35, dưới Lightbox ở 55) ---
         if let Some(person) = person_card.as_ref() {
             root = root.child(
-                gpui::deferred(info::render_person_card(&self.store, person, window, cx))
-                    .with_priority(45),
+                gpui::deferred(info::render_person_card(
+                    &self.store,
+                    person,
+                    &self.person_alias_input,
+                    window,
+                    cx,
+                ))
+                .with_priority(45),
             );
         }
         if group_popup_open {

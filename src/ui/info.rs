@@ -3606,10 +3606,21 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
 pub fn render_person_card(
     store: &Entity<AppStore>,
     person: &api::GroupMember,
+    alias_input: &Entity<InputState>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let (lang, pal, me_uid, me, thread_match, is_friend_list, all_threads) = {
+    let (
+        lang,
+        pal,
+        me_uid,
+        me,
+        thread_match,
+        is_friend_list,
+        all_threads,
+        alias_editing,
+        alias_editing_uid,
+    ) = {
         let s = store.read(cx);
         let me_uid = current_uid(s);
         let tm = s.threads.iter().find(|t| t.id == person.uid).cloned();
@@ -3622,6 +3633,8 @@ pub fn render_person_card(
             tm,
             in_friends,
             s.threads.clone(),
+            s.person_card_alias_editing,
+            s.person_card_alias_uid.clone(),
         )
     };
 
@@ -3630,14 +3643,48 @@ pub fn render_person_card(
     let extra = ensure_person_extra(store, &person.uid, is_self, cx);
     let detail = extra.detail.as_ref();
 
+    let zalo_orig_name = if is_self {
+        String::new()
+    } else if let Some(d) = detail.filter(|x| !x.name.trim().is_empty()) {
+        d.name.trim().to_string()
+    } else if let Some(d) = detail.filter(|x| !x.zalo_name.trim().is_empty()) {
+        d.zalo_name.trim().to_string()
+    } else {
+        String::new()
+    };
+
+    let current_alias = if is_self {
+        String::new()
+    } else if let Some(al) = thread_match
+        .as_ref()
+        .map(|t| t.alias.trim())
+        .filter(|s| !s.is_empty())
+    {
+        al.to_string()
+    } else if let Some(th_name) = thread_match
+        .as_ref()
+        .map(|t| t.name.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if !zalo_orig_name.is_empty() && th_name != zalo_orig_name {
+            th_name.to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
     let display = if is_self {
         if !me.name.is_empty() {
             me.name.clone()
         } else {
             person.name.clone()
         }
-    } else if let Some(d) = detail.filter(|x| !x.name.is_empty()) {
-        d.name.clone()
+    } else if !current_alias.is_empty() {
+        current_alias.clone()
+    } else if !zalo_orig_name.is_empty() {
+        zalo_orig_name.clone()
     } else if let Some(th) = thread_match.as_ref().filter(|x| !x.name.is_empty()) {
         th.name.clone()
     } else if !person.name.is_empty() {
@@ -3773,6 +3820,8 @@ pub fn render_person_card(
             cx.stop_propagation();
             st_close.update(cx, |s, cx| {
                 s.person_card = None;
+                s.person_card_alias_editing = false;
+                s.person_card_alias_uid.clear();
                 cx.notify();
             });
         })
@@ -3876,6 +3925,206 @@ pub fn render_person_card(
     let max_card_w = (f32::from(vp.width) - 32.0).max(280.0);
     let max_card_h = (f32::from(vp.height) - 48.0).max(280.0);
 
+    let can_edit_alias = !is_self && !is_oa && !person.uid.trim().is_empty();
+    let is_editing_alias = can_edit_alias && alias_editing && alias_editing_uid == person.uid;
+    let show_zalo_subtitle = !is_self
+        && !current_alias.is_empty()
+        && !zalo_orig_name.is_empty()
+        && current_alias != zalo_orig_name;
+
+    let name_block: AnyElement = if is_editing_alias {
+        let st_save = store.clone();
+        let st_clear = store.clone();
+        let st_cancel = store.clone();
+        let inp_save = alias_input.clone();
+        let uid_save = person.uid.clone();
+        let uid_clear = person.uid.clone();
+        let has_existing_alias = !current_alias.is_empty();
+        div()
+            .w_full()
+            .max_w(px(280.0))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .child(Input::new(alias_input).w_full()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .id("pc-alias-save")
+                            .px(px(12.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .bg(pal.accent)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(pal.accent_ink)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.accent2))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                let val = inp_save.read(cx).value().to_string();
+                                social_actions::set_alias_for(
+                                    st_save.clone(),
+                                    uid_save.clone(),
+                                    val,
+                                    cx,
+                                );
+                            })
+                            .child(t(lang, "Lưu", "Save")),
+                    )
+                    .when(has_existing_alias, |el| {
+                        el.child(
+                            div()
+                                .id("pc-alias-clear")
+                                .px(px(10.0))
+                                .py(px(5.0))
+                                .rounded(px(8.0))
+                                .bg(pal.surface2)
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(pal.danger)
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    social_actions::set_alias_for(
+                                        st_clear.clone(),
+                                        uid_clear.clone(),
+                                        String::new(),
+                                        cx,
+                                    );
+                                })
+                                .child(t(lang, "Xoá biệt danh", "Clear alias")),
+                        )
+                    })
+                    .child(
+                        div()
+                            .id("pc-alias-cancel")
+                            .px(px(10.0))
+                            .py(px(5.0))
+                            .rounded(px(8.0))
+                            .bg(pal.surface2)
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(pal.text2)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(pal.surface3))
+                            .on_click(move |_, _, cx| {
+                                cx.stop_propagation();
+                                st_cancel.update(cx, |s, cx| {
+                                    s.person_card_alias_editing = false;
+                                    cx.notify();
+                                });
+                            })
+                            .child(t(lang, "Huỷ", "Cancel")),
+                    ),
+            )
+            .into_any_element()
+    } else {
+        let st_alias_ed = store.clone();
+        let inp_ed = alias_input.clone();
+        let uid_ed = person.uid.clone();
+        let init_al = current_alias.clone();
+        let ph_al = t(lang, "Nhập biệt danh…", "Enter alias…").to_string();
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(3.0))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(17.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(pal.text)
+                            .text_center()
+                            .child(display.clone()),
+                    )
+                    .when(is_self, |el| {
+                        el.child(
+                            div()
+                                .id("pc-self-name-edit")
+                                .size(px(26.0))
+                                .flex_shrink_0()
+                                .rounded(px(8.0))
+                                .bg(pal.surface2)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    st_self_name_ed.update(cx, |s, cx| {
+                                        s.person_card = None;
+                                        s.profile_modal_open = true;
+                                        cx.notify();
+                                    });
+                                })
+                                .child(icon(IconKind::Edit, 13.0, pal.muted)),
+                        )
+                    })
+                    .when(can_edit_alias, |el| {
+                        el.child(
+                            div()
+                                .id("pc-alias-edit-btn")
+                                .size(px(26.0))
+                                .flex_shrink_0()
+                                .rounded(px(8.0))
+                                .bg(pal.surface2)
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(pal.surface3))
+                                .on_click(move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    inp_ed.update(cx, |st, cx| {
+                                        st.set_placeholder(ph_al.clone(), window, cx);
+                                        st.set_value(init_al.clone(), window, cx);
+                                        st.focus(window, cx);
+                                    });
+                                    st_alias_ed.update(cx, |s, cx| {
+                                        s.person_card_alias_editing = true;
+                                        s.person_card_alias_uid = uid_ed.clone();
+                                        cx.notify();
+                                    });
+                                })
+                                .child(icon(IconKind::Edit, 13.0, pal.muted)),
+                        )
+                    }),
+            )
+            .when(show_zalo_subtitle, |el| {
+                el.child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(pal.muted)
+                        .child(format!(
+                            "{}: {}",
+                            t(lang, "Tên Zalo", "Zalo name"),
+                            zalo_orig_name
+                        )),
+                )
+            })
+            .into_any_element()
+    };
+
     // Phần thân cuộn bên trong cùng container với `cover_box` để avatar `mt(-44px)` nổi ĐÈ LÊN TRÊN nền bìa.
     let mut scroll = div()
         .px(px(18.0))
@@ -3892,43 +4141,7 @@ pub fn render_person_card(
                 .items_center()
                 .gap(px(8.0))
                 .child(av_stage)
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .text_size(px(17.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(pal.text)
-                                .child(display.clone()),
-                        )
-                        .when(is_self, |el| {
-                            el.child(
-                                div()
-                                    .id("pc-self-name-edit")
-                                    .size(px(26.0))
-                                    .rounded(px(8.0))
-                                    .bg(pal.surface2)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(pal.surface3))
-                                    .on_click(move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        st_self_name_ed.update(cx, |s, cx| {
-                                            s.person_card = None;
-                                            s.profile_modal_open = true;
-                                            cx.notify();
-                                        });
-                                    })
-                                    .child(icon(IconKind::Edit, 13.0, pal.muted)),
-                            )
-                        }),
-                )
+                .child(name_block)
                 .child(badges)
                 .when(!bio.is_empty(), |el| {
                     el.child(

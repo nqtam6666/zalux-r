@@ -77,6 +77,8 @@ pub fn session_cookie_header() -> String {
 pub struct Thread {
     pub id: String,
     pub name: String,
+    /// Biệt danh (tên gợi nhớ) do người dùng đặt riêng cho liên hệ này (`alias/list/v2`).
+    pub alias: String,
     pub last: String,
     pub avatar: String,
     pub group: bool,
@@ -808,8 +810,8 @@ pub fn threads_local_instant() -> Vec<Thread> {
             } else {
                 None
             };
-            let name = if let Some(al) = alias {
-                al
+            let name = if let Some(ref al) = alias {
+                al.clone()
             } else if !r.name.trim().is_empty() {
                 r.name.clone()
             } else if let Some(n) = names.get(&r.id).filter(|s| !s.trim().is_empty()) {
@@ -855,9 +857,11 @@ pub fn threads_local_instant() -> Vec<Thread> {
                 .cloned()
                 .unwrap_or((false, String::new()));
             let has_my_msg = last_mine || my_msg_threads.contains(&r.id);
+            let alias_val = alias.unwrap_or_default();
             Thread {
                 id: r.id,
                 name,
+                alias: alias_val,
                 last,
                 avatar: r.avatar,
                 group: is_group,
@@ -4741,6 +4745,7 @@ fn thread_from_value(v: &Value, pin_ids: &[String], mute_ids: &[String]) -> Thre
         derived: bool_of(v, "derived"),
         presence: str_of(v, "presence"),
         last: str_of(v, "last"),
+        alias: str_of(v, "alias"),
         name: str_of(v, "name"),
         id,
         last_reaction: None,

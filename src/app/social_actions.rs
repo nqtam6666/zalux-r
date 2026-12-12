@@ -2334,7 +2334,7 @@ pub fn add_user_to_group_now(
 }
 
 pub fn alias_now(store: Entity<AppStore>, cx: &mut App) {
-    let (sess_gen, tid, alias) = {
+    let (tid, alias) = {
         let s = store.read(cx);
         if !s.logged_in {
             return;
@@ -2342,10 +2342,29 @@ pub fn alias_now(store: Entity<AppStore>, cx: &mut App) {
         let Some(tid) = s.active.clone() else {
             return;
         };
-        (s.session_gen, tid, s.alias.trim().to_string())
+        (tid, s.alias.trim().to_string())
+    };
+    set_alias_for(store, tid, alias, cx);
+}
+
+/// Đặt hoặc xoá biệt danh (tên gợi nhớ) cho bất kỳ người dùng `tid` nào (từ InfoPanel hoặc PersonCard).
+pub fn set_alias_for(store: Entity<AppStore>, tid: String, alias: String, cx: &mut App) {
+    let tid = tid.trim().to_string();
+    let alias = alias.trim().to_string();
+    if tid.is_empty() {
+        return;
+    }
+    let sess_gen = {
+        let s = store.read(cx);
+        if !s.logged_in {
+            return;
+        }
+        s.session_gen
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let res = spawn_bg(async move { api::set_alias(&tid, &alias).await }).await;
+        let tid_bg = tid.clone();
+        let alias_bg = alias.clone();
+        let res = spawn_bg(async move { api::set_alias(&tid_bg, &alias_bg).await }).await;
         let still_valid = cx.update(|cx| {
             let s = store.read(cx);
             s.logged_in && s.session_gen == sess_gen
@@ -2355,14 +2374,28 @@ pub fn alias_now(store: Entity<AppStore>, cx: &mut App) {
         }
         match res {
             Ok(Ok(())) => {
-                let lang = lang_of(&store, cx);
-                toast_async_if_sess(
-                    &store,
-                    sess_gen,
-                    t(lang, "Đã lưu biệt danh", "Alias saved"),
-                    false,
-                    cx,
-                );
+                let cleared = alias.is_empty();
+                store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    if let Some(th) = s.threads.iter_mut().find(|t| t.id == tid) {
+                        th.alias = alias.clone();
+                        if !cleared {
+                            th.name = alias.clone();
+                        }
+                    }
+                    if s.person_card_alias_uid == tid {
+                        s.person_card_alias_editing = false;
+                    }
+                    let lang = s.lang();
+                    let msg = if cleared {
+                        t(lang, "Đã xoá biệt danh", "Alias removed")
+                    } else {
+                        t(lang, "Đã lưu biệt danh", "Alias saved")
+                    };
+                    s.show_toast(msg, false, cx);
+                });
                 refresh_threads_async(store, cx).await;
             }
             Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),

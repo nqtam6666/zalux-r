@@ -196,6 +196,8 @@ pub struct AppStore {
     // --- Hồ sơ & Điều hướng Rail/Sidebar ---
     pub me: api::MeProfile,
     pub person_card: Option<api::GroupMember>,
+    pub person_card_alias_editing: bool,
+    pub person_card_alias_uid: String,
     pub rail_tab: usize,
     pub side_tab: usize,
     pub side_filter_open: bool,
@@ -426,6 +428,8 @@ impl AppStore {
             shell_settings: settings,
             me: api::MeProfile::default(),
             person_card: None,
+            person_card_alias_editing: false,
+            person_card_alias_uid: String::new(),
             rail_tab: 0,
             side_tab: 0,
             side_filter_open: false,
@@ -642,6 +646,8 @@ impl AppStore {
         self.todo_loading = false;
         self.show_info = false;
         self.person_card = None;
+        self.person_card_alias_editing = false;
+        self.person_card_alias_uid.clear();
 
         self.draft.clear();
         self.pending_attachments.clear();
@@ -1006,6 +1012,8 @@ impl AppStore {
         self.react_detail = None;
         self.msg_detail = None;
         self.person_card = None;
+        self.person_card_alias_editing = false;
+        self.person_card_alias_uid.clear();
         self.group_popup_open = false;
         self.group_popup_settings = false;
         self.group_popup_members = false;

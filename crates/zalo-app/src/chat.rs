@@ -3782,6 +3782,24 @@ impl AppCore {
         )
         .await
         .map_err(|e| e.to_string())?;
+        let trimmed_alias = alias.trim().to_string();
+        let uid_owned = user_id.to_string();
+        let db = self.db.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            let mut map: std::collections::HashMap<String, String> = db
+                .setting("user_aliases")
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default();
+            if trimmed_alias.is_empty() {
+                map.remove(&uid_owned);
+            } else {
+                map.insert(uid_owned, trimmed_alias);
+            }
+            if let Ok(js) = serde_json::to_string(&map) {
+                db.set_setting("user_aliases", &js);
+            }
+        })
+        .await;
         self.invalidate_friends_cache();
         Ok(resp)
     }
