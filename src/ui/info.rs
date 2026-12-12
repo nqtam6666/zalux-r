@@ -3698,7 +3698,7 @@ struct PersonCardEditState {
     editing: bool,
     uid: String,
     epoch: u64,
-    lang: Lang,
+    placeholder: String,
     alias_input: Entity<InputState>,
 }
 
@@ -3730,22 +3730,79 @@ pub fn render_person_card(
     let extra = ensure_person_extra(store, &person.uid, is_self, cx);
     let detail = extra.detail.as_ref();
 
+    let zalo_orig_name = if is_self {
+        String::new()
+    } else if let Some(d) = detail.filter(|x| !x.zalo_name.trim().is_empty()) {
+        d.zalo_name.trim().to_string()
+    } else if let Some(d) = detail.filter(|x| !x.name.trim().is_empty()) {
+        d.name.trim().to_string()
+    } else if let Some(fr) = friend_match.as_ref().filter(|f| !f.zalo_name.trim().is_empty()) {
+        fr.zalo_name.trim().to_string()
+    } else {
+        String::new()
+    };
+
+    let current_alias = if is_self {
+        String::new()
+    } else if let Some(al) = thread_match
+        .as_ref()
+        .map(|t| t.alias.trim())
+        .filter(|s| !s.is_empty())
+    {
+        al.to_string()
+    } else if let Some(th_name) = thread_match
+        .as_ref()
+        .map(|t| t.name.trim())
+        .filter(|s| !s.is_empty())
+    {
+        if !zalo_orig_name.is_empty() && th_name != zalo_orig_name {
+            th_name.to_string()
+        } else {
+            String::new()
+        }
+    } else if let Some(fr) = friend_match.as_ref() {
+        let fnm = fr.name.trim();
+        let fzn = fr.zalo_name.trim();
+        if !fnm.is_empty() && !fzn.is_empty() && fnm != fzn {
+            fnm.to_string()
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+
     let display = if is_self {
         if !me.name.is_empty() {
             me.name.clone()
         } else {
             person.name.clone()
         }
+    } else if !current_alias.is_empty() {
+        current_alias.clone()
+    } else if !zalo_orig_name.is_empty() {
+        zalo_orig_name.clone()
     } else if let Some(th) = thread_match.as_ref().filter(|x| !x.name.is_empty()) {
         th.name.clone()
     } else if let Some(fr) = friend_match.as_ref().filter(|x| !x.name.is_empty()) {
         fr.name.clone()
-    } else if let Some(d) = detail.filter(|x| !x.name.is_empty()) {
-        d.name.clone()
     } else if !person.name.is_empty() {
         person.name.clone()
     } else {
         t(lang, "Người dùng Zalo", "Zalo User").to_string()
+    };
+
+    let show_zalo_subtitle = !is_self
+        && !current_alias.is_empty()
+        && !zalo_orig_name.is_empty()
+        && current_alias != zalo_orig_name;
+    // Chuẩn Zalo: khi xoá hết chữ trong ô sửa tên gợi nhớ thì hiển thị tên Zalo gốc làm placeholder.
+    let alias_placeholder = if !zalo_orig_name.is_empty() {
+        zalo_orig_name.clone()
+    } else if !display.is_empty() {
+        display.clone()
+    } else {
+        t(lang, "Nhập tên gợi nhớ…", "Enter nickname…").to_string()
     };
 
     let avatar = if is_self && !me.avatar.is_empty() {
@@ -3818,19 +3875,14 @@ pub fn render_person_card(
 
     let can_edit_alias = !is_self && !is_oa && !person.uid.is_empty();
     let cur_pc_epoch = PERSON_POPUP_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
+    let ph_init = alias_placeholder.clone();
     let edit_state = window.use_keyed_state("pc-inline-edit-state", cx, |window, cx| {
-        let alias_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t(
-                lang,
-                "Nhập tên gợi nhớ (để trống = tên Zalo)…",
-                "Enter nickname (empty = Zalo name)…",
-            ))
-        });
+        let alias_input = cx.new(|cx| InputState::new(window, cx).placeholder(ph_init.clone()));
         PersonCardEditState {
             editing: false,
             uid: String::new(),
             epoch: cur_pc_epoch,
-            lang,
+            placeholder: ph_init,
             alias_input,
         }
     });
@@ -3842,20 +3894,13 @@ pub fn render_person_card(
             st.epoch = cur_pc_epoch;
         });
     }
-    if edit_state.read(cx).lang != lang {
+    if edit_state.read(cx).placeholder != alias_placeholder {
         let inp = edit_state.read(cx).alias_input.clone();
+        let next_ph = alias_placeholder.clone();
         inp.update(cx, |s, cx| {
-            s.set_placeholder(
-                t(
-                    lang,
-                    "Nhập tên gợi nhớ (để trống = tên Zalo)…",
-                    "Enter nickname (empty = Zalo name)…",
-                ),
-                window,
-                cx,
-            );
+            s.set_placeholder(next_ph.clone(), window, cx);
         });
-        edit_state.update(cx, |st, _| st.lang = lang);
+        edit_state.update(cx, |st, _| st.placeholder = next_ph);
     }
     let is_editing_alias = can_edit_alias && edit_state.read(cx).editing;
 
@@ -4260,6 +4305,19 @@ pub fn render_person_card(
                 .gap(px(8.0))
                 .child(av_stage)
                 .child(name_stage)
+                .when(show_zalo_subtitle, |el| {
+                    el.child(
+                        div()
+                            .mt(px(-4.0))
+                            .text_size(px(12.0))
+                            .text_color(pal.muted)
+                            .text_center()
+                            .child(format!(
+                                "{}: {zalo_orig_name}",
+                                t(lang, "Tên Zalo", "Zalo name")
+                            )),
+                    )
+                })
                 .child(badges)
                 .when(!bio.is_empty(), |el| {
                     el.child(

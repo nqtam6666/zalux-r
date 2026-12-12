@@ -556,9 +556,15 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                     };
                     if let Some(ref nm) = target_name {
                         for th in s.threads.iter_mut() {
-                            if th.id == uid && !th.group && th.name != *nm {
-                                th.name = nm.clone();
-                                changed = true;
+                            if th.id == uid && !th.group {
+                                if th.name != *nm {
+                                    th.name = nm.clone();
+                                    changed = true;
+                                }
+                                if th.alias != alias {
+                                    th.alias = alias.clone();
+                                    changed = true;
+                                }
                             }
                         }
                         for fr in s.friends.iter_mut() {
@@ -570,6 +576,13 @@ pub fn handle_event(store: &Entity<AppStore>, ev: &str, payload: Value, cx: &mut
                         if let Some(pc) = s.person_card.as_mut() {
                             if pc.uid == uid && pc.name != *nm {
                                 pc.name = nm.clone();
+                                changed = true;
+                            }
+                        }
+                    } else {
+                        for th in s.threads.iter_mut() {
+                            if th.id == uid && !th.group && th.alias != alias {
+                                th.alias = alias.clone();
                                 changed = true;
                             }
                         }

@@ -2386,6 +2386,7 @@ pub fn set_alias_for_uid_now(
                         for th in s.threads.iter_mut() {
                             if th.id == uid && !th.group {
                                 th.name = alias.clone();
+                                th.alias = alias.clone();
                             }
                         }
                         for fr in s.friends.iter_mut() {
@@ -2409,12 +2410,15 @@ pub fn set_alias_for_uid_now(
                             .find(|f| f.uid == uid)
                             .map(|f| f.zalo_name.trim().to_string())
                             .filter(|z| !z.is_empty());
-                        if let Some(zn) = fallback_zalo {
-                            for th in s.threads.iter_mut() {
-                                if th.id == uid && !th.group {
+                        for th in s.threads.iter_mut() {
+                            if th.id == uid && !th.group {
+                                th.alias.clear();
+                                if let Some(ref zn) = fallback_zalo {
                                     th.name = zn.clone();
                                 }
                             }
+                        }
+                        if let Some(zn) = fallback_zalo {
                             for fr in s.friends.iter_mut() {
                                 if fr.uid == uid {
                                     fr.name = zn.clone();
@@ -2431,7 +2435,12 @@ pub fn set_alias_for_uid_now(
                         }
                     }
                     let lang = s.lang();
-                    s.show_toast(t(lang, "Đã lưu tên gợi nhớ", "Nickname saved"), false, cx);
+                    let toast_msg = if alias.is_empty() {
+                        t(lang, "Đã xoá tên gợi nhớ", "Nickname removed")
+                    } else {
+                        t(lang, "Đã lưu tên gợi nhớ", "Nickname saved")
+                    };
+                    s.show_toast(toast_msg, false, cx);
                 });
                 let store_fr = store.clone();
                 cx.update(|cx| refresh_friends_silent(store_fr, cx));
