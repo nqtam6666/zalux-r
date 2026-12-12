@@ -302,7 +302,18 @@ impl RootShell {
                     || s.group_call_pick_open
                     || s.group_call_invite_open;
                 if any {
+                    let had_lightbox = s.lightbox.is_some();
                     s.close_overlay_modals();
+                    if had_lightbox
+                        && s.logged_in
+                        && s.rail_tab == 0
+                        && s.active.is_some()
+                        && !s.is_active_group_send_locked()
+                        && !s.search_open
+                        && !s.chat_search_open
+                    {
+                        cx.emit(AppEvent::FocusComposer);
+                    }
                     cx.notify();
                     return true;
                 }
@@ -416,7 +427,62 @@ impl RootShell {
                 });
                 cx.stop_propagation();
             }
-            let _ = window;
+            return;
+        }
+
+        // Gõ phím ký tự bình thường khi chưa focus ô nhập nào -> tự focus khung soạn tin & chèn ký tự đầu tiên.
+        let no_shortcut_mod =
+            !ctrl_or_cmd && !event.keystroke.modifiers.alt && !event.keystroke.modifiers.function;
+        if no_shortcut_mod && window.focused(cx).is_none_or(|fh| fh == self.focus_handle) {
+            if let Some(ch) = event
+                .keystroke
+                .key_char
+                .as_deref()
+                .filter(|s| !s.is_empty() && s.chars().all(|c| !c.is_control()))
+            {
+                let can_type_to_composer = {
+                    let s = self.store.read(cx);
+                    let has_overlay = s.lightbox.is_some()
+                        || s.settings_open
+                        || s.sync_open
+                        || s.storage_modal_open
+                        || s.contact_manager_open.is_some()
+                        || s.profile_modal_open
+                        || s.person_card.is_some()
+                        || s.group_popup_open
+                        || s.forward_for.is_some()
+                        || s.forward_batch.is_some()
+                        || s.poll_modal_open
+                        || s.poll_detail_modal.is_some()
+                        || s.hide_conv_for.is_some()
+                        || s.confirm_thread_act.is_some()
+                        || s.add_to_group_for.is_some()
+                        || s.reminder_detail.is_some()
+                        || s.sticker_preview_pack.is_some()
+                        || s.msg_preview_modal.is_some()
+                        || s.logout_confirm
+                        || s.react_detail.is_some()
+                        || s.msg_detail.is_some()
+                        || s.create_group_open
+                        || s.invite_group_open
+                        || s.group_call_pick_open
+                        || s.group_call_invite_open
+                        || s.search_open
+                        || s.chat_search_open;
+                    s.logged_in
+                        && s.rail_tab == 0
+                        && s.active.is_some()
+                        && !s.is_active_group_send_locked()
+                        && !has_overlay
+                };
+                if can_type_to_composer {
+                    let text = ch.to_string();
+                    self.store.update(cx, |_, cx| {
+                        cx.emit(AppEvent::ComposerInsertText(text));
+                    });
+                    cx.stop_propagation();
+                }
+            }
         }
     }
 }

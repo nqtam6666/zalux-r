@@ -318,6 +318,23 @@ impl LightboxView {
         self.store.update(cx, |s, cx| {
             s.close_popovers();
             s.lightbox = None;
+            let no_blocking_overlay = s.person_card.is_none()
+                && !s.group_popup_open
+                && !s.settings_open
+                && !s.profile_modal_open
+                && !s.sync_open
+                && !s.storage_modal_open
+                && s.contact_manager_open.is_none()
+                && !s.search_open
+                && !s.chat_search_open;
+            if s.logged_in
+                && s.rail_tab == 0
+                && s.active.is_some()
+                && !s.is_active_group_send_locked()
+                && no_blocking_overlay
+            {
+                cx.emit(crate::app::AppEvent::FocusComposer);
+            }
             cx.notify();
         });
         media_cache::release_after_lightbox();
