@@ -237,6 +237,62 @@ pub enum SidebarEntry {
     },
 }
 
+/// Hội thoại OA (không ghim) bị tách sang kho lưu trữ OA riêng khi bật `archive_oa_ads`.
+pub fn is_oa_archived_thread(t: &api::Thread, archive_oa_ads: bool) -> bool {
+    archive_oa_ads && t.oa && !t.pinned && !t.hidden
+}
+
+/// Dựng danh sách mục hiển thị cho tab `Ưu tiên`, `Khác`, kho lưu trữ `OA` hoặc bộ lọc `Người lạ`, `Chưa đọc`, `Nhóm`, `Thẻ`.
+pub fn build_sidebar_entries_with_oa(
+    visible_pool: &[api::Thread],
+    tab_other: bool,
+    tab_oa: bool,
+    archive_oa_ads: bool,
+    stranger_mode: bool,
+    only_unread: bool,
+    only_groups: bool,
+    active_label: Option<i64>,
+) -> Vec<SidebarEntry> {
+    let matches_filters = |t: &api::Thread| -> bool {
+        (!only_unread || t.unread > 0)
+            && (!only_groups || t.group)
+            && active_label
+                .map(|lid| t.label_ids.contains(&lid))
+                .unwrap_or(true)
+    };
+
+    if tab_oa && archive_oa_ads {
+        let mut oa_rows: Vec<api::Thread> = visible_pool
+            .iter()
+            .filter(|t| is_oa_archived_thread(t, true) && matches_filters(t))
+            .cloned()
+            .collect();
+        oa_rows.sort_by(|a, b| b.last_ts.cmp(&a.last_ts));
+        return oa_rows.into_iter().map(SidebarEntry::Thread).collect();
+    }
+
+    let filtered_pool: Vec<api::Thread>;
+    let pool: &[api::Thread] = if archive_oa_ads {
+        filtered_pool = visible_pool
+            .iter()
+            .filter(|t| !is_oa_archived_thread(t, true))
+            .cloned()
+            .collect();
+        &filtered_pool
+    } else {
+        visible_pool
+    };
+
+    build_sidebar_entries(
+        pool,
+        tab_other,
+        stranger_mode,
+        only_unread,
+        only_groups,
+        active_label,
+    )
+}
+
 /// Dựng danh sách mục hiển thị cho tab `Ưu tiên`, `Khác` hoặc bộ lọc `Người lạ`, `Chưa đọc`, `Nhóm`, `Thẻ`.
 pub fn build_sidebar_entries(
     visible_pool: &[api::Thread],
@@ -522,7 +578,7 @@ pub struct SidebarView {
     search_quick_targets: Vec<(String, bool)>,
     last_search_sync: String,
     last_search_open: bool,
-    last_filter_key: (bool, bool, bool, bool, Option<i64>),
+    last_filter_key: (usize, bool, bool, bool, Option<i64>),
     last_lang: Lang,
     _subscriptions: Vec<Subscription>,
 }
@@ -585,7 +641,7 @@ impl SidebarView {
             search_quick_targets: Vec::new(),
             last_search_sync: initial_search,
             last_search_open: initial_search_open,
-            last_filter_key: (false, false, false, false, None),
+            last_filter_key: (0, false, false, false, None),
             last_lang: lang,
             _subscriptions: subscriptions,
         }
@@ -995,7 +1051,8 @@ impl SidebarView {
             active_label,
             stranger_mode,
             filter_open,
-            tab_other,
+            side_tab,
+            archive_oa_ads,
             loading,
             has_hidden_unread,
             active_id,
@@ -1019,7 +1076,8 @@ impl SidebarView {
                 s.label_filter,
                 s.stranger_filter,
                 s.side_filter_open,
-                s.side_tab == 1,
+                s.side_tab,
+                s.shell_settings.archive_oa_ads,
                 s.loading_threads,
                 s.has_hidden_unread(),
                 s.active.clone(),
@@ -1029,11 +1087,13 @@ impl SidebarView {
             )
         };
 
+        let tab_other = side_tab == 1;
+        let tab_oa = side_tab == 2 && archive_oa_ads;
         let q = q_raw.trim().to_lowercase();
         let in_search_mode = search_open || !q.is_empty();
 
         // Đặt lại cuộn lên đỉnh khi đổi tab / bộ lọc.
-        let cur_filter_key = (tab_other, stranger_mode, only_unread, only_groups, active_label);
+        let cur_filter_key = (side_tab, stranger_mode, only_unread, only_groups, active_label);
         if self.last_filter_key != cur_filter_key {
             self.last_filter_key = cur_filter_key;
             self.thread_scroll.scroll_to_item(0, ScrollStrategy::Top);
@@ -1058,12 +1118,20 @@ impl SidebarView {
 
         let unread_prior: i64 = visible_pool
             .iter()
-            .filter(|th| !th.muted && !is_other_thread(th))
+            .filter(|th| {
+                !th.muted
+                    && !is_other_thread(th)
+                    && !is_oa_archived_thread(th, archive_oa_ads)
+            })
             .map(|th| th.unread.max(0))
             .sum();
         let unread_other: i64 = visible_pool
             .iter()
-            .filter(|th| !th.muted && is_other_thread(th))
+            .filter(|th| {
+                !th.muted
+                    && is_other_thread(th)
+                    && !is_oa_archived_thread(th, archive_oa_ads)
+            })
             .map(|th| th.unread.max(0))
             .sum();
 
@@ -1349,8 +1417,9 @@ impl SidebarView {
                 head = head.child(scope_bar);
             }
         } else {
-            let prior_active = !tab_other && !stranger_mode;
+            let prior_active = !tab_other && !tab_oa && !stranger_mode;
             let other_active = tab_other && !stranger_mode;
+            let oa_active = tab_oa && !stranger_mode;
             let st_p = self.store.clone();
             let mut tab_prior = div()
                 .id("side-tab-prior")
@@ -1521,6 +1590,66 @@ impl SidebarView {
                 .child(tab_prior)
                 .child(tab_other_btn);
 
+            if archive_oa_ads {
+                let st_oa = self.store.clone();
+                let tab_oa_btn = div()
+                    .id("side-tab-oa-archive")
+                    .h(px(28.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .px(px(10.0))
+                    .rounded_full()
+                    .tooltip(move |window, cx| {
+                        Tooltip::new(t(
+                            lang,
+                            "Kho lưu trữ OA / Quảng cáo (đã tắt thông báo)",
+                            "OA / Ads archive (muted)",
+                        ))
+                        .build(window, cx)
+                    })
+                    .bg(if oa_active {
+                        pal.accent_soft
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .border_1()
+                    .border_color(if oa_active {
+                        hexa(0x0b7cff, 0.26)
+                    } else {
+                        gpui::transparent_black()
+                    })
+                    .text_size(px(12.5))
+                    .font_weight(if oa_active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if oa_active {
+                        if pal.is_dark { hex(0xf3f8ff) } else { pal.accent_fg }
+                    } else {
+                        pal.muted
+                    })
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        if oa_active {
+                            s
+                        } else {
+                            s.bg(pal.surface2).text_color(pal.text)
+                        }
+                    })
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        st_oa.update(cx, |s, cx| {
+                            s.side_tab = 2;
+                            s.stranger_filter = false;
+                            cx.notify();
+                        });
+                    })
+                    .child("OA");
+                tabs_row = tabs_row.child(tab_oa_btn);
+            }
+
             if stranger_mode {
                 let st_back = self.store.clone();
                 tabs_row = tabs_row.child(
@@ -1680,9 +1809,11 @@ impl SidebarView {
         let body: AnyElement = if in_search_mode {
             self.render_search_results(q, search_scope, &all_threads, &label_color_map, pal, lang, cx)
         } else {
-            let mut entries = build_sidebar_entries(
+            let mut entries = build_sidebar_entries_with_oa(
                 &visible_pool,
                 tab_other,
+                tab_oa,
+                archive_oa_ads,
                 stranger_mode,
                 only_unread,
                 only_groups,
@@ -1691,6 +1822,35 @@ impl SidebarView {
             promote_draft_entries(&mut entries, &draft_timestamps);
 
             let mut list_col = div().flex_1().min_h_0().w_full().flex().flex_col();
+
+            if tab_oa && !stranger_mode {
+                let oa_count = entries.len();
+                list_col = list_col.child(
+                    div()
+                        .id("oa-archive-banner")
+                        .w_full()
+                        .px(px(12.0))
+                        .py(px(7.0))
+                        .bg(pal.surface)
+                        .border_b_1()
+                        .border_color(pal.border)
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon(IconKind::Mute, 13.0, pal.muted))
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_size(px(11.5))
+                                .text_color(pal.muted)
+                                .child(format!(
+                                    "{} ({oa_count}) · {}",
+                                    t(lang, "Lưu trữ OA & Quảng cáo", "OA & Ads archive"),
+                                    t(lang, "Đã tắt thông báo", "Muted")
+                                )),
+                        ),
+                );
+            }
 
             // Header quay lại khi đang ở bên trong "Tin nhắn từ người lạ"
             if stranger_mode {
@@ -6118,5 +6278,55 @@ mod tests {
         qlist.sort_by_key(|th| search_thread_rank(th, "quân"));
         let qids: Vec<&str> = qlist.iter().map(|t| t.id.as_str()).collect();
         assert_eq!(qids, vec!["u_recent", "u_older", "u_quang", "u_empty"]);
+    }
+
+    #[test]
+    fn archive_oa_ads_moves_unpinned_oa_to_oa_tab_and_keeps_pinned_oa() {
+        let friend = api::Thread {
+            id: "u1".into(),
+            name: "An".into(),
+            is_friend: true,
+            last_ts: 5000,
+            ..Default::default()
+        };
+        let oa_ad = api::Thread {
+            id: "oa_game".into(),
+            name: "Cổng Game Zalo".into(),
+            oa: true,
+            unread: 3,
+            last_ts: 9000,
+            ..Default::default()
+        };
+        let oa_pinned = api::Thread {
+            id: "oa_bank".into(),
+            name: "Ngân hàng".into(),
+            oa: true,
+            pinned: true,
+            last_ts: 4000,
+            ..Default::default()
+        };
+        let pool = vec![friend, oa_ad, oa_pinned];
+
+        let prior = build_sidebar_entries_with_oa(&pool, false, false, true, false, false, false, None);
+        let prior_ids: Vec<&str> = prior
+            .iter()
+            .filter_map(|e| match e {
+                SidebarEntry::Thread(t) => Some(t.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert!(prior_ids.contains(&"u1"));
+        assert!(prior_ids.contains(&"oa_bank"));
+        assert!(!prior_ids.contains(&"oa_game"), "unpinned OA must be hidden from Ưu tiên");
+
+        let oa_tab = build_sidebar_entries_with_oa(&pool, false, true, true, false, false, false, None);
+        let oa_ids: Vec<&str> = oa_tab
+            .iter()
+            .filter_map(|e| match e {
+                SidebarEntry::Thread(t) => Some(t.id.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(oa_ids, vec!["oa_game"]);
     }
 }

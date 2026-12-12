@@ -861,9 +861,10 @@ impl AppStore {
     }
 
     pub fn unread_total(&self) -> i64 {
+        let archive_oa = self.shell_settings.archive_oa_ads;
         self.threads
             .iter()
-            .filter(|t| !t.muted && !t.hidden)
+            .filter(|t| !t.muted && !t.hidden && !(archive_oa && t.oa && !t.pinned))
             .map(|t| t.unread.max(0))
             .sum()
     }

@@ -1471,14 +1471,18 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
 
             let is_latest_in_thread = update_thread_from_message(store, &tid, &m, active, cx);
 
-            // Desktop notification + âm báo: bỏ qua tin của chính mình và hội thoại tắt thông báo.
+            // Desktop notification + âm báo: bỏ qua tin của chính mình, hội thoại tắt thông báo
+            // và toàn bộ tài khoản OA (không ghim) khi người dùng bật "Tách & tắt thông báo OA / Quảng cáo".
             if !m.mine {
-                let found_thread = store
-                    .read(cx)
-                    .threads
-                    .iter()
-                    .find(|t| t.id == tid)
-                    .map(|t| (t.name.clone(), t.muted, t.group));
+                let (found_thread, archive_oa_ads) = {
+                    let s = store.read(cx);
+                    let ft = s
+                        .threads
+                        .iter()
+                        .find(|t| t.id == tid)
+                        .map(|t| (t.name.clone(), t.muted, t.group, t.oa, t.pinned));
+                    (ft, s.shell_settings.archive_oa_ads)
+                };
                 let payload_is_group = payload
                     .get("is_group")
                     .and_then(|v| v.as_bool())
@@ -1487,8 +1491,9 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                 let preview = api::preview_text(&m);
                 let tid_noti = tid.clone();
                 match found_thread {
-                    Some((tname, muted, t_group)) if !tname.trim().is_empty() => {
-                        if !muted {
+                    Some((tname, muted, t_group, t_oa, t_pinned)) if !tname.trim().is_empty() => {
+                        let suppressed = muted || (archive_oa_ads && t_oa && !t_pinned);
+                        if !suppressed {
                             system::notify_incoming(system::IncomingMessage {
                                 thread_id: tid_noti,
                                 thread_name: tname,
@@ -1503,16 +1508,21 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     other => {
                         // Tra DB tên/mute trên worker pool để không bao giờ chặn UI thread.
                         spawn_bg(async move {
-                            let (mut tname, muted, t_group) = match other {
+                            let (mut tname, muted, t_group, t_oa, t_pinned) = match other {
                                 Some(v) => v,
-                                None => {
-                                    (String::new(), api::is_thread_muted_in_db(&tid_noti), false)
-                                }
+                                None => (
+                                    String::new(),
+                                    api::is_thread_muted_in_db(&tid_noti),
+                                    false,
+                                    false,
+                                    false,
+                                ),
                             };
                             if tname.trim().is_empty() {
                                 tname = api::thread_name_from_db(&tid_noti).unwrap_or_default();
                             }
-                            if !muted {
+                            let suppressed = muted || (archive_oa_ads && t_oa && !t_pinned);
+                            if !suppressed {
                                 system::notify_incoming(system::IncomingMessage {
                                     thread_id: tid_noti,
                                     thread_name: tname,

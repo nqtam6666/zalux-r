@@ -1534,7 +1534,42 @@ impl SettingsModalView {
                         cx,
                     );
                 },
-            ));
+            ))
+            .child({
+                let st_oa = self.store.clone();
+                toggle_row(
+                    "set-archive-oa-ads",
+                    IconKind::Mute,
+                    t(
+                        lang,
+                        "Tách & tắt thông báo OA / Quảng cáo",
+                        "Archive & mute OA / Ads",
+                    ),
+                    t(
+                        lang,
+                        "Gom tài khoản OA (Cổng Game, ZNS, quảng cáo…) vào tab OA riêng, không báo âm thanh/thông báo",
+                        "Move unpinned OA accounts into a silent OA archive tab with no notifications or unread badge",
+                    ),
+                    cfg.archive_oa_ads,
+                    false,
+                    pal,
+                    move |v, window, cx| {
+                        apply_shell_patch(
+                            &st_oa,
+                            json!({ "archive_oa_ads": v }),
+                            Some(window),
+                            cx,
+                        );
+                        st_oa.update(cx, |s, cx| {
+                            if !v && s.side_tab == 2 {
+                                s.side_tab = 0;
+                            }
+                            s.sync_unread_badge();
+                            cx.notify();
+                        });
+                    },
+                )
+            });
 
         div()
             .flex()

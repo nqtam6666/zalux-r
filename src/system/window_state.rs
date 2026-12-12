@@ -108,6 +108,8 @@ pub struct ShellSettings {
     pub notify_hide_preview: bool,
     /// Hiện thông báo desktop ngay cả khi cửa sổ Zalux đang mở/focus.
     pub notify_when_focused: bool,
+    /// Gom các tài khoản OA / Quảng cáo (không ghim) vào mục lưu trữ riêng & tắt toàn bộ thông báo.
+    pub archive_oa_ads: bool,
     /// Bấm X thì ẩn xuống tray thay vì thoát (chỉ áp dụng khi tray khả dụng).
     pub minimize_to_tray: bool,
     /// Tự khởi động Zalux cùng phiên đăng nhập Linux (XDG autostart).
@@ -167,6 +169,7 @@ impl Default for ShellSettings {
             notifications: true,
             notify_hide_preview: false,
             notify_when_focused: false,
+            archive_oa_ads: false,
             minimize_to_tray: true,
             autostart: false,
             auto_check_updates: true,
@@ -210,6 +213,7 @@ impl ShellSettings {
                 | "notifications"
                 | "notify_hide_preview"
                 | "notify_when_focused"
+                | "archive_oa_ads"
                 | "minimize_to_tray"
                 | "autostart"
                 | "auto_check_updates"
@@ -227,6 +231,7 @@ impl ShellSettings {
                         "notifications" => out.notifications = b,
                         "notify_hide_preview" => out.notify_hide_preview = b,
                         "notify_when_focused" => out.notify_when_focused = b,
+                        "archive_oa_ads" => out.archive_oa_ads = b,
                         "minimize_to_tray" => out.minimize_to_tray = b,
                         "autostart" => out.autostart = b,
                         "auto_check_updates" => out.auto_check_updates = b,
@@ -841,6 +846,7 @@ mod tests {
             notifications: false,
             notify_hide_preview: true,
             notify_when_focused: true,
+            archive_oa_ads: true,
             minimize_to_tray: true,
             autostart: true,
             auto_check_updates: false,
@@ -862,7 +868,8 @@ mod tests {
         let json = serde_json::to_string(&s).unwrap();
         let v: serde_json::Value = serde_json::from_str(&json).unwrap();
         let obj = v.as_object().unwrap();
-        assert_eq!(obj.len(), 25);
+        assert_eq!(obj.len(), 26);
+        assert_eq!(v["archive_oa_ads"], true);
         assert_eq!(v["allow_unencrypted_storage"], false);
         assert_eq!(v["account_display_seen"], true);
         assert_eq!(v["theme"], "light");
