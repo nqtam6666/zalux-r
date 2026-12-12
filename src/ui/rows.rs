@@ -120,8 +120,12 @@ fn pick_single_lang_notice(lines: &[String], lang: crate::i18n::Lang) -> String 
 
 /// Nhận diện mọi tin thông báo/thẻ hệ thống nhóm (thêm/xóa thành viên, đổi tên, đổi ảnh đại diện,
 /// thẻ tạo nhóm mới) kể cả khi Zalo trả dưới dạng `chat.webcontent` / `chat.webcontent.v2` ZInstant.
-pub fn detect_group_system_kind(m: &Message, lang: crate::i18n::Lang) -> Option<GroupSystemKind> {
-    detect_group_system_kind_with_rich(m, m.rich.as_ref(), lang)
+pub fn detect_group_system_kind(
+    m: &Message,
+    is_group: bool,
+    lang: crate::i18n::Lang,
+) -> Option<GroupSystemKind> {
+    detect_group_system_kind_with_rich(m, m.rich.as_ref(), is_group, lang)
 }
 
 /// Bản mở rộng nhận `RichMessage` đã hydrate từ cache ZInstant (`resolve_rich_for_msg`),
@@ -129,9 +133,14 @@ pub fn detect_group_system_kind(m: &Message, lang: crate::i18n::Lang) -> Option<
 pub fn detect_group_system_kind_with_rich(
     m: &Message,
     rich_override: Option<&zalo_app::rich::RichMessage>,
+    is_group: bool,
     lang: crate::i18n::Lang,
 ) -> Option<GroupSystemKind> {
-    if m.attachment.is_some() || m.sticker.is_some() {
+    if m.attachment.is_some()
+        || m.sticker.is_some()
+        || m.kind == "recall"
+        || m.kind == "chat.undo"
+    {
         return None;
     }
 
@@ -193,24 +202,52 @@ pub fn detect_group_system_kind_with_rich(
         return None;
     }
 
-    // 1. Thẻ chào tạo nhóm mới (ZInstant song ngữ: "Bạn vừa tạo nhóm" / "You just created group" / "Xem mã QR tham gia nhóm")
-    let is_created_card = low.contains("bạn vừa tạo nhóm")
-        || low.contains("you just created group")
-        || low.contains("you created the group")
-        || low.contains("xem mã qr tham gia nhóm")
-        || low.contains("view group invite qr code")
-        || ((low.contains("đặt tên nhóm") || low.contains("set group name"))
-            && (low.contains("vẫy tay chào") || low.contains("wave to hello")));
+    // Xác định nguồn gốc hệ thống chặt chẽ: KHÔNG coi `m.raw` bắt đầu bằng `{` (quote/RTF/mention
+    // của tin `webchat` người dùng bình thường) là tin hệ thống.
+    let is_user_quote_or_rtf = m.kind == "webchat"
+        && rich.is_none()
+        && (raw_low.contains("\"quote\"")
+            || raw_low.contains("\"action\":\"rtf\"")
+            || raw_low.contains("\"styles\""));
+    let is_explicit_sys_marker = raw_low.contains("msginfo.actionlist")
+        || raw_low.contains("zinstantdata")
+        || raw_low.contains("forceshowmsginfo")
+        || raw_low.contains("\"act_type\"")
+        || raw_low.contains("\"act\":\"update_avatar\"")
+        || raw_low.contains("\"act\":\"update_group\"")
+        || raw_low.contains("\"act\":\"update\"")
+        || raw_low.contains("\"act\":\"add_member\"")
+        || raw_low.contains("\"act\":\"remove_member\"")
+        || raw_low.contains("\"act\":\"leave\"")
+        || raw_low.contains("\"act\":\"join\"")
+        || raw_low.contains("\"act\":\"group_event\"")
+        || raw_low.contains("action.group.")
+        || raw_low.contains("action.msg.");
+    let is_system_origin = !is_user_quote_or_rtf
+        && (rich.is_some() || m.kind != "webchat" || is_explicit_sys_marker);
+
+    // 1. Thẻ chào tạo nhóm mới (chỉ trong hội thoại nhóm + nguồn hệ thống/ZInstant)
+    let is_created_card = is_group
+        && is_system_origin
+        && (low.contains("bạn vừa tạo nhóm")
+            || low.contains("you just created group")
+            || low.contains("you created the group")
+            || low.contains("xem mã qr tham gia nhóm")
+            || low.contains("view group invite qr code")
+            || ((low.contains("đặt tên nhóm") || low.contains("set group name"))
+                && (low.contains("vẫy tay chào") || low.contains("wave to hello"))));
     if is_created_card {
         return Some(GroupSystemKind::GroupCreated);
     }
 
-    // 2. Thẻ đổi ảnh đại diện nhóm ("Bạn đã đổi ảnh đại diện nhóm" / `act: update_avatar`)
-    let is_avatar_changed = low.contains("đổi ảnh đại diện nhóm")
-        || low.contains("changed the group avatar")
-        || low.contains("updated the group avatar")
-        || low.contains("changed group avatar")
-        || raw_low.contains("\"act\":\"update_avatar\"");
+    // 2. Thẻ đổi ảnh đại diện nhóm (chỉ trong hội thoại nhóm + nguồn hệ thống/ZInstant)
+    let is_avatar_changed = is_group
+        && is_system_origin
+        && (low.contains("đổi ảnh đại diện nhóm")
+            || low.contains("changed the group avatar")
+            || low.contains("updated the group avatar")
+            || low.contains("changed group avatar")
+            || raw_low.contains("\"act\":\"update_avatar\""));
     if is_avatar_changed {
         let mut avatar_url = rich
             .map(|r| {
@@ -272,49 +309,55 @@ pub fn detect_group_system_kind_with_rich(
         return Some(GroupSystemKind::AvatarChanged { avatar_url, label });
     }
 
-    // 3. Các thông báo sự kiện nhóm khác (thêm/xóa thành viên, rời nhóm, đổi tên/mô tả/hình nền/cài đặt nhóm)
-    let is_exact_sys_sentence = matches!(
+    // 3. Các thông báo sự kiện nhóm & đổi hình nền
+    let is_wallpaper_exact = matches!(
         low.trim(),
         "hình nền đã được thay đổi"
             | "hình nền đã được thay đổi."
-            | "mô tả nhóm được cập nhật"
-            | "mô tả nhóm được cập nhật."
-            | "mô tả nhóm đã được cập nhật"
-            | "mô tả nhóm đã được cập nhật."
             | "wallpaper has been changed"
-            | "group description updated"
     );
-    let is_group_event_text = m.kind == "group.event"
-        || m.kind.starts_with("action.group.")
-        || raw_low.contains("msginfo.actionlist")
-        || is_exact_sys_sentence
-        || low.contains("thêm vào nhóm")
-        || low.contains("added to the group")
-        || (low.contains("added ") && low.contains("to the group"))
-        || low.contains("xóa khỏi nhóm")
-        || low.contains("xoá khỏi nhóm")
-        || low.contains("removed from the group")
-        || (low.contains("removed ") && low.contains("from the group"))
-        || low.contains("rời khỏi nhóm")
-        || low.contains("left the group")
-        || low.contains("đã tham gia nhóm")
-        || low.contains("joined the group")
-        || low.contains("đổi tên nhóm")
-        || low.contains("changed the group name")
-        || low.contains("renamed the group")
-        || low.contains("cập nhật mô tả nhóm")
-        || low.contains("mô tả nhóm được cập nhật")
-        || low.contains("mô tả nhóm đã được cập nhật")
-        || low.contains("updated the group description")
-        || low.contains("hình nền đã được thay đổi")
-        || low.contains("đã đổi hình nền")
-        || low.contains("làm phó nhóm")
-        || low.contains("gỡ quyền phó nhóm")
-        || low.contains("trưởng nhóm mới")
-        || low.contains("bị chặn khỏi nhóm")
-        || low.contains("cài đặt nhóm")
-        || low.contains("link tham gia nhóm")
-        || low.contains("nhóm đã bị giải tán");
+    let is_group_desc_exact = is_group
+        && matches!(
+            low.trim(),
+            "mô tả nhóm được cập nhật"
+                | "mô tả nhóm được cập nhật."
+                | "mô tả nhóm đã được cập nhật"
+                | "mô tả nhóm đã được cập nhật."
+                | "group description updated"
+        );
+    let is_exact_sys_sentence = !is_user_quote_or_rtf && (is_wallpaper_exact || is_group_desc_exact);
+    let is_group_event_text = is_exact_sys_sentence
+        || (is_group
+            && (m.kind == "group.event"
+                || m.kind.starts_with("action.group.")
+                || raw_low.contains("msginfo.actionlist")
+                || low.contains("thêm vào nhóm")
+                || low.contains("added to the group")
+                || (low.contains("added ") && low.contains("to the group"))
+                || low.contains("xóa khỏi nhóm")
+                || low.contains("xoá khỏi nhóm")
+                || low.contains("removed from the group")
+                || (low.contains("removed ") && low.contains("from the group"))
+                || low.contains("rời khỏi nhóm")
+                || low.contains("left the group")
+                || low.contains("đã tham gia nhóm")
+                || low.contains("joined the group")
+                || low.contains("đổi tên nhóm")
+                || low.contains("changed the group name")
+                || low.contains("renamed the group")
+                || low.contains("cập nhật mô tả nhóm")
+                || low.contains("mô tả nhóm được cập nhật")
+                || low.contains("mô tả nhóm đã được cập nhật")
+                || low.contains("updated the group description")
+                || low.contains("hình nền đã được thay đổi")
+                || low.contains("đã đổi hình nền")
+                || low.contains("làm phó nhóm")
+                || low.contains("gỡ quyền phó nhóm")
+                || low.contains("trưởng nhóm mới")
+                || low.contains("bị chặn khỏi nhóm")
+                || low.contains("cài đặt nhóm")
+                || low.contains("link tham gia nhóm")
+                || low.contains("nhóm đã bị giải tán")));
 
     if is_group_event_text {
         if m.kind == "group.poll"
@@ -324,13 +367,7 @@ pub fn detect_group_system_kind_with_rich(
         {
             return None;
         }
-        let is_system_origin = rich.is_some()
-            || is_exact_sys_sentence
-            || m.kind != "webchat"
-            || raw_low.contains("msginfo.actionlist")
-            || raw_low.contains("\"action\":")
-            || m.raw.trim_start().starts_with('{');
-        if is_system_origin {
+        if is_system_origin || is_exact_sys_sentence {
             let filtered: Vec<String> = lines
                 .into_iter()
                 .filter(|l| {
@@ -353,10 +390,25 @@ pub fn detect_group_system_kind_with_rich(
 /// `attType: "l.a.header.only"`) có `m.rich` renderable và KHÔNG phải tin hệ
 /// thống — phải đi qua `RichCard` để hiển thị banner + tiêu đề + nút mở.
 pub fn is_system(m: &Message) -> bool {
+    is_system_in(m, true)
+}
+
+/// Biến thể có biết ngữ cảnh `is_group` và đọc thêm cache ZInstant đã hydrate (`peek_hydrated_rich_for_msg`),
+/// giúp `build_rows` tách cụm avatar/tên người gửi chính xác ngay sau khi thông báo ZInstant nạp xong.
+pub fn is_system_in(m: &Message, is_group: bool) -> bool {
+    if m.kind == "recall" || m.kind == "chat.undo" {
+        return false;
+    }
     if m.kind == "system" || m.kind == "group.event" || m.kind.starts_with("action.") {
         return true;
     }
-    if detect_group_system_kind(m, crate::i18n::Lang::Vi).is_some() {
+    let hydrated = m
+        .rich
+        .as_ref()
+        .and_then(|r| crate::ui::rich::peek_hydrated_rich_for_msg(m, r));
+    if detect_group_system_kind_with_rich(m, hydrated.as_ref(), is_group, crate::i18n::Lang::Vi)
+        .is_some()
+    {
         return true;
     }
     if m.kind == "chat.list.action" {
@@ -490,7 +542,7 @@ pub fn build_rows(messages: &[Message], is_group: bool) -> Vec<Row> {
         }
         let mine = m.mine;
 
-        if is_system(m) {
+        if is_system_in(m, is_group) {
             push_dividers(&mut out, messages, i, i, prev_end_ts);
             out.push(Row::Msg {
                 idx: i,
@@ -599,11 +651,11 @@ pub fn build_rows(messages: &[Message], is_group: bool) -> Vec<Row> {
             if run.len() > 1 {
                 let end_idx = j;
                 let first = i == 0
-                    || is_system(&messages[i - 1])
+                    || is_system_in(&messages[i - 1], is_group)
                     || messages[i - 1].sticker.is_some()
                     || !same_group(&messages[i - 1], m);
                 let last = end_idx + 1 >= messages.len()
-                    || is_system(&messages[end_idx + 1])
+                    || is_system_in(&messages[end_idx + 1], is_group)
                     || messages[end_idx + 1].sticker.is_some()
                     || !same_group(&messages[end_idx], &messages[end_idx + 1]);
                 push_dividers(&mut out, messages, i, end_idx, prev_end_ts);
@@ -624,11 +676,11 @@ pub fn build_rows(messages: &[Message], is_group: bool) -> Vec<Row> {
         }
 
         let first = i == 0
-            || is_system(&messages[i - 1])
+            || is_system_in(&messages[i - 1], is_group)
             || messages[i - 1].sticker.is_some()
             || !same_group(&messages[i - 1], m);
         let last = i + 1 >= messages.len()
-            || is_system(&messages[i + 1])
+            || is_system_in(&messages[i + 1], is_group)
             || messages[i + 1].sticker.is_some()
             || !same_group(m, &messages[i + 1]);
         push_dividers(&mut out, messages, i, i, prev_end_ts);
@@ -1063,7 +1115,7 @@ mod tests {
         });
         assert!(is_system(&add_msg));
         assert_eq!(
-            detect_group_system_kind(&add_msg, crate::i18n::Lang::Vi),
+            detect_group_system_kind(&add_msg, true, crate::i18n::Lang::Vi),
             Some(GroupSystemKind::Notice(
                 "Anh Tú Atus, Đô La được bạn thêm vào nhóm.".into()
             ))
@@ -1080,7 +1132,7 @@ mod tests {
         });
         assert!(is_system(&created_msg));
         assert_eq!(
-            detect_group_system_kind(&created_msg, crate::i18n::Lang::Vi),
+            detect_group_system_kind(&created_msg, true, crate::i18n::Lang::Vi),
             Some(GroupSystemKind::GroupCreated)
         );
 
@@ -1094,7 +1146,7 @@ mod tests {
         });
         assert!(is_system(&avt_msg));
         assert_eq!(
-            detect_group_system_kind(&avt_msg, crate::i18n::Lang::Vi),
+            detect_group_system_kind(&avt_msg, true, crate::i18n::Lang::Vi),
             Some(GroupSystemKind::AvatarChanged {
                 avatar_url: "https://example.test/group-avt.jpg".into(),
                 label: "Bạn đã đổi ảnh đại diện nhóm".into(),
@@ -1124,5 +1176,40 @@ mod tests {
         // Tin nhắn thường của người dùng gõ chữ "đổi tên nhóm" KHÔNG được biến thành system pill!
         let normal_user_msg = msg(1_700_000_003_000, true, "", "Anh đổi tên nhóm giúp em nhé");
         assert!(!is_system(&normal_user_msg));
+
+        // Tin webchat có reply/quote (`{"quote":...}`) hoặc RTF (`{"action":"rtf",...}`) chứa từ khoá nhóm
+        // tuyệt đối KHÔNG bị chiếm quyền thành system pill hoặc thẻ nhóm.
+        let mut quote_msg = msg(1_700_000_003_100, false, "Lan", "Anh đổi tên nhóm giúp em nhé");
+        quote_msg.raw = r#"{"quote":{"msg":"ok","cliMsgId":"1"}}"#.into();
+        assert!(!is_system_in(&quote_msg, true));
+        assert_eq!(
+            detect_group_system_kind(&quote_msg, true, crate::i18n::Lang::Vi),
+            None
+        );
+
+        let mut rtf_msg = msg(1_700_000_003_200, false, "Lan", "Bạn vừa tạo nhóm à?");
+        rtf_msg.raw = r#"{"action":"rtf","styles":[{"start":0,"len":3,"st":"b"}]}"#.into();
+        assert!(!is_system_in(&rtf_msg, true));
+        assert_eq!(
+            detect_group_system_kind(&rtf_msg, true, crate::i18n::Lang::Vi),
+            None
+        );
+
+        // Hội thoại 1:1 không được nhận diện nhầm tin người dùng là thẻ tạo nhóm / đổi ảnh nhóm.
+        let dm_msg = msg(1_700_000_003_300, false, "Minh", "Đổi ảnh đại diện nhóm đi");
+        assert!(!is_system_in(&dm_msg, false));
+        assert_eq!(
+            detect_group_system_kind(&dm_msg, false, crate::i18n::Lang::Vi),
+            None
+        );
+
+        // Tin đã thu hồi không bao giờ bị phân loại thành thông báo hệ thống nhóm.
+        let mut recalled = msg(1_700_000_003_400, true, "", "Bạn vừa tạo nhóm");
+        recalled.kind = "recall".into();
+        assert!(!is_system_in(&recalled, true));
+        assert_eq!(
+            detect_group_system_kind(&recalled, true, crate::i18n::Lang::Vi),
+            None
+        );
     }
 }

@@ -40,6 +40,7 @@ pub struct ForwardMediaTarget {
     pub cli_id: String,
     pub url: String,
     pub title: String,
+    pub is_link: bool,
 }
 
 /// Trạng thái soạn tin dở dang lưu riêng cho từng hội thoại (văn bản, ảnh/tệp dán sẵn, định dạng, trả lời).

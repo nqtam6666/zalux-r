@@ -2458,6 +2458,21 @@ pub fn rename_group_now(store: Entity<AppStore>, cx: &mut App) {
     update_group_info_now(store, tid, name, None, cx);
 }
 
+/// Bộ đếm thế hệ chỉnh sửa thông tin nhóm theo `gid` chống eventual-consistency ghi đè ngược.
+fn group_edit_gen_map() -> &'static std::sync::Mutex<std::collections::HashMap<String, u64>> {
+    static GENS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+        std::sync::OnceLock::new();
+    GENS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn current_group_edit_gen(gid: &str) -> u64 {
+    group_edit_gen_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(gid).copied())
+        .unwrap_or(0)
+}
+
 /// Cập nhật tên và/hoặc mô tả nhóm (dùng từ Popup nhóm hoặc Sidebar phải).
 pub fn update_group_info_now(
     store: Entity<AppStore>,
@@ -2491,6 +2506,15 @@ pub fn update_group_info_now(
         });
         return;
     }
+    let edit_gen = {
+        if let Ok(mut m) = group_edit_gen_map().lock() {
+            let e = m.entry(gid.clone()).or_insert(0);
+            *e = e.wrapping_add(1).max(1);
+            *e
+        } else {
+            0
+        }
+    };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let gid_bg = gid.clone();
         let name_bg = name.clone();
@@ -2534,19 +2558,52 @@ pub fn update_group_info_now(
                 });
                 if valid {
                     refresh_threads_async(store.clone(), cx).await;
-                    // Refresh lại `group_info` để đồng bộ trạng thái xác thực từ server.
+                    // Refresh lại `group_info` để đồng bộ trạng thái xác thực từ server,
+                    // đồng thời bảo toàn `members`/`member_avatars`/`desc` và tên vừa lưu.
                     let gid_rf = gid.clone();
                     if let Ok(mut g) = spawn_bg(async move { api::group_info(&gid_rf).await }).await {
                         store.update(cx, |s, cx| {
-                            if !s.logged_in || s.session_gen != sess_gen {
+                            if !s.logged_in
+                                || s.session_gen != sess_gen
+                                || current_group_edit_gen(&gid) != edit_gen
+                            {
                                 return;
                             }
-                            if g.desc.trim().is_empty() {
-                                if let Some(ref d) = desc_clean {
+                            let prev_opt = s
+                                .group_info_cache
+                                .get(&gid)
+                                .cloned()
+                                .or_else(|| {
+                                    (s.group_info.id == gid).then(|| s.group_info.clone())
+                                });
+                            if let Some(prev) = prev_opt {
+                                if g.members.is_empty() && !prev.members.is_empty() {
+                                    g.members = prev.members;
+                                }
+                                if g.member_avatars.is_empty() && !prev.member_avatars.is_empty() {
+                                    g.member_avatars = prev.member_avatars;
+                                }
+                                if g.desc.trim().is_empty() && desc_clean.is_none() && !prev.desc.trim().is_empty() {
+                                    g.desc = prev.desc;
+                                }
+                                // Chống eventual-consistency trả lại tên cũ ngay sau khi lưu.
+                                if g.name.trim().is_empty() || g.name == prev.name && prev.name != name {
+                                    g.name = name.clone();
+                                }
+                            }
+                            if let Some(ref d) = desc_clean {
+                                if g.desc.trim().is_empty() && !d.is_empty() {
                                     g.desc = d.clone();
                                 }
                             }
+                            // Bảo đảm tên vừa lưu không bị server eventual-consistency lật ngược.
+                            if g.name.trim() != name.trim() {
+                                g.name = name.clone();
+                            }
                             if !g.id.is_empty() {
+                                if let Some(th) = s.threads.iter_mut().find(|t| t.id == gid) {
+                                    th.name = g.name.clone();
+                                }
                                 s.cache_group_info(gid.clone(), g.clone());
                                 if s.active.as_deref() == Some(gid.as_str()) {
                                     s.set_group_info(g);

@@ -109,10 +109,16 @@ impl ContactManagerModalView {
         });
 
         let mut subs = Vec::new();
-        subs.push(cx.observe(&store, |this, store, cx| {
+        subs.push(cx.observe_in(&store, window, |this, store, window, cx| {
             let mode = store.read(cx).contact_manager_open;
             if mode != this.was_mode {
                 this.was_mode = mode;
+                this.last_search_query.clear();
+                this.search_input.update(cx, |inp, cx| {
+                    if !inp.value().is_empty() {
+                        inp.set_value("", window, cx);
+                    }
+                });
                 if let Some(m) = mode {
                     this.selected.clear();
                     this.pending_confirm = None;

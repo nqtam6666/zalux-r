@@ -40,7 +40,7 @@ pub struct StickerFrames {
 
 type ReadyCb = Box<dyn FnOnce(String) + Send + 'static>;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Pool {
     Avatar,
     Media,
@@ -716,10 +716,29 @@ pub fn zalux_logo() -> Option<Arc<RenderImage>> {
         .clone()
 }
 
-fn pool_for_width(width: u32) -> Pool {
+const MAX_FAILED_ENTRIES: usize = 512;
+
+fn record_failed(failed: &mut HashMap<String, (std::time::Instant, u8)>, key: String) {
+    if failed.len() >= MAX_FAILED_ENTRIES && !failed.contains_key(&key) {
+        failed.retain(|_, (ts, _)| ts.elapsed().as_secs() < FAIL_BACKOFF_SECS);
+        if failed.len() >= MAX_FAILED_ENTRIES {
+            let mut entries: Vec<(String, std::time::Instant)> =
+                failed.iter().map(|(k, (ts, _))| (k.clone(), *ts)).collect();
+            entries.sort_by_key(|(_, ts)| *ts);
+            let drop_n = entries.len() / 2;
+            for (k, _) in entries.into_iter().take(drop_n) {
+                failed.remove(&k);
+            }
+        }
+    }
+    let retries = failed.get(&key).map(|(_, n)| *n).unwrap_or(0);
+    failed.insert(key, (std::time::Instant::now(), retries.saturating_add(1)));
+}
+
+fn pool_for(width: u32, square_crop: bool) -> Pool {
     if width == 0 {
         Pool::LightboxHd
-    } else if width <= 160 {
+    } else if square_crop || width <= 160 {
         Pool::Avatar
     } else {
         Pool::Media
@@ -758,15 +777,25 @@ fn get_cached_inner(
         return None;
     }
     let key = make_key(src, width, rotate_deg, square_crop);
-    let pool = pool_for_width(width);
+    let pool = pool_for(width, square_crop);
     let t = next_tick();
+    let mut in_backoff = false;
     if let Ok(mut g) = cache().lock() {
         if let Some(img) = g.pool_mut(pool).get(&key, t) {
             return Some(img);
         }
+        if let Some((ts, _)) = g.failed.get(&key) {
+            if ts.elapsed().as_secs() < FAIL_BACKOFF_SECS {
+                in_backoff = true;
+            }
+        }
     }
-    // Với `data:image/...` (như QR login) giải mã đồng bộ 1 lần rồi cache ngay.
+    // Với `data:image/...` (như QR login) giải mã đồng bộ 1 lần rồi cache ngay;
+    // nếu dữ liệu hỏng thì ghi negative-cache để không lặp lại decode trên UI mỗi frame.
     if let Some(rest) = src.strip_prefix("data:image/") {
+        if in_backoff {
+            return None;
+        }
         if let Some((_, b64)) = rest.split_once(";base64,") {
             if let Some(bytes) = decode_base64_lenient(b64) {
                 let decoded = if square_crop {
@@ -777,12 +806,16 @@ fn get_cached_inner(
                 if let Some(img) = decoded {
                     let mut dropped = Vec::new();
                     if let Ok(mut g) = cache().lock() {
+                        g.failed.remove(&key);
                         g.pool_mut(pool).insert(key, img.clone(), t, &mut dropped);
                     }
                     enqueue_drops(dropped);
                     return Some(img);
                 }
             }
+        }
+        if let Ok(mut g) = cache().lock() {
+            record_failed(&mut g.failed, key);
         }
     }
     None
@@ -849,7 +882,7 @@ fn request_image_inner(
         return Some(hit);
     }
     let key = make_key(&src, width, rotate_deg, square_crop);
-    let pool = pool_for_width(width);
+    let pool = pool_for(width, square_crop);
     let t = next_tick();
     {
         let mut g = cache().lock().ok()?;
@@ -904,9 +937,7 @@ fn request_image_inner(
                     .insert(key_bg.clone(), img, next_tick(), &mut dropped);
                 ws
             } else {
-                let retries = g.failed.get(&key_bg).map(|(_, n)| *n).unwrap_or(0);
-                g.failed
-                    .insert(key_bg.clone(), (std::time::Instant::now(), retries.saturating_add(1)));
+                record_failed(&mut g.failed, key_bg.clone());
                 // Không gọi waiter khi tải/giải mã thất bại — tránh bão `AppStore::notify()` mỗi 24ms.
                 Vec::new()
             }
@@ -979,9 +1010,7 @@ pub fn request_emoji_cell(
                     .insert(key_bg.clone(), img, next_tick(), &mut dropped);
                 ws
             } else {
-                let retries = g.failed.get(&key_bg).map(|(_, n)| *n).unwrap_or(0);
-                g.failed
-                    .insert(key_bg.clone(), (std::time::Instant::now(), retries.saturating_add(1)));
+                record_failed(&mut g.failed, key_bg.clone());
                 Vec::new()
             }
         } else {
@@ -1382,12 +1411,11 @@ pub fn request_sticker(
                 g.failed.remove(&key_bg);
                 g.media
                     .insert(key_bg.clone(), img, next_tick(), &mut dropped);
+                ws
             } else {
-                let retries = g.failed.get(&key_bg).map(|(_, n)| *n).unwrap_or(0);
-                g.failed
-                    .insert(key_bg.clone(), (std::time::Instant::now(), retries.saturating_add(1)));
+                record_failed(&mut g.failed, key_bg.clone());
+                Vec::new()
             }
-            ws
         } else {
             Vec::new()
         };
@@ -1418,15 +1446,19 @@ async fn fetch_raw_bytes(src: &str, width: u32) -> Option<Vec<u8>> {
 
 fn make_key(src: &str, width: u32, rotate_deg: u32, square_crop: bool) -> String {
     // Dùng `api::img_cache_key` để bỏ tham số chữ ký tạm (`?t=`, `?key=`, `?sig=`),
-    // đồng thời giữ nguyên `width == 0` -> `#orig` tách biệt hoàn toàn với preview `#m`/`#s`.
+    // đồng thời tách rõ avatar 128px (`sq128:`) với avatar HD 256px (`sq256:`) và `#orig`.
     let norm = if src.starts_with("http://") || src.starts_with("https://") {
         api::img_cache_key(src, width)
     } else {
         let bucket = api::img_bucket(width);
         format!("{bucket}:{src}")
     };
-    let prefix = if square_crop { "sq:" } else { "" };
-    format!("{prefix}{}:{norm}", rotate_deg % 360)
+    if square_crop {
+        let sq_tier = if width <= 160 { 128 } else { 256 };
+        format!("sq{sq_tier}:{}:{norm}", rotate_deg % 360)
+    } else {
+        format!("{}:{norm}", rotate_deg % 360)
+    }
 }
 
 #[cfg(test)]
@@ -1457,9 +1489,9 @@ mod tests {
 
     #[test]
     fn info_archive_thumb_width_160_routes_to_avatar_pool() {
-        assert!(matches!(pool_for_width(160), Pool::Avatar));
-        assert!(matches!(pool_for_width(0), Pool::LightboxHd));
-        assert!(matches!(pool_for_width(480), Pool::Media));
+        assert!(matches!(pool_for(160, false), Pool::Avatar));
+        assert!(matches!(pool_for(0, false), Pool::LightboxHd));
+        assert!(matches!(pool_for(480, false), Pool::Media));
     }
 
     #[test]
@@ -1545,5 +1577,18 @@ mod tests {
         let sz_l = av_l.size(0);
         assert_eq!(sz_l.width.0 as u32, 128);
         assert_eq!(sz_l.height.0 as u32, 128);
+    }
+
+    #[test]
+    fn avatar_256_routes_to_avatar_pool_and_distinct_key_from_128() {
+        assert_eq!(pool_for(128, true), Pool::Avatar);
+        assert_eq!(pool_for(256, true), Pool::Avatar);
+        assert_eq!(pool_for(256, false), Pool::Media);
+        assert_eq!(pool_for(0, false), Pool::LightboxHd);
+
+        let url = "https://s240-ava-talk.zadn.vn/a/b/c.jpg?t=123";
+        let k128 = make_key(url, 128, 0, true);
+        let k256 = make_key(url, 256, 0, true);
+        assert_ne!(k128, k256);
     }
 }

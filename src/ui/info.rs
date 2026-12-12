@@ -3491,14 +3491,26 @@ pub fn render_info_panel(view: &Entity<InfoPanelView>) -> AnyElement {
 #[derive(Clone, Default)]
 struct CachedPersonExtra {
     detail: Option<api::UserProfileDetail>,
+    detail_attempted_at: Option<std::time::Instant>,
     shared_photos: Vec<api::MediaPhoto>,
     related_gids: Vec<String>,
 }
 
 const MAX_PERSON_CACHE_ENTRIES: usize = 256;
+const PERSON_DETAIL_RETRY_SECS: u64 = 90;
 
 static PERSON_CACHE: OnceLock<Mutex<HashMap<String, CachedPersonExtra>>> = OnceLock::new();
 static PERSON_INFLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+static PERSON_POPUP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static GROUP_POPUP_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn mark_person_popup_closed() {
+    PERSON_POPUP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn mark_group_popup_closed() {
+    GROUP_POPUP_EPOCH.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
 
 pub fn clear_person_cache() {
     if let Some(c) = PERSON_CACHE.get() {
@@ -3527,7 +3539,11 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
     let cache = PERSON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     let cached_hit = cache.lock().ok().and_then(|g| g.get(uid).cloned());
     if let Some(ref hit) = cached_hit {
-        if hit.detail.is_some() {
+        let detail_fresh = hit.detail.is_some()
+            || hit
+                .detail_attempted_at
+                .is_some_and(|t| t.elapsed().as_secs() < PERSON_DETAIL_RETRY_SECS);
+        if detail_fresh {
             return hit.clone();
         }
     }
@@ -3537,10 +3553,14 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
         .map(|mut g| g.insert(uid.to_string()))
         .unwrap_or(false);
     if should_fetch {
+        // Đồng bộ hoàn tất cả 2 pha trước khi gỡ khỏi `PERSON_INFLIGHT` (tránh gỡ sớm khi Pha 2 xong trước Pha 1).
+        let pending_phases = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(2));
+
         // Pha 1: tải `user_profile` (có `full_avatar` & ảnh bìa) độc lập để trả kết quả ngay,
         // không bị nghẽn bởi `api::media` / `api::related_groups`.
         let uid_p = uid.to_string();
         let st_p = store.clone();
+        let phases_p1 = pending_phases.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             let uid_k = uid_p.clone();
             let prof_opt = spawn_bg(async move { api::user_profile(&uid_p).await.ok() })
@@ -3550,19 +3570,22 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
 
             st_p.update(cx, |s, cx| {
                 if s.session_gen == sess_gen && s.logged_in {
-                    if let Some(ref det) = prof_opt {
-                        if let Ok(mut g) = PERSON_CACHE
-                            .get_or_init(|| Mutex::new(HashMap::new()))
-                            .lock()
-                        {
-                            if g.len() >= MAX_PERSON_CACHE_ENTRIES && !g.contains_key(&uid_k) {
-                                if let Some(evict_k) = g.keys().next().cloned() {
-                                    g.remove(&evict_k);
-                                }
+                    if let Ok(mut g) = PERSON_CACHE
+                        .get_or_init(|| Mutex::new(HashMap::new()))
+                        .lock()
+                    {
+                        if g.len() >= MAX_PERSON_CACHE_ENTRIES && !g.contains_key(&uid_k) {
+                            if let Some(evict_k) = g.keys().next().cloned() {
+                                g.remove(&evict_k);
                             }
-                            let entry = g.entry(uid_k.clone()).or_default();
+                        }
+                        let entry = g.entry(uid_k.clone()).or_default();
+                        entry.detail_attempted_at = Some(std::time::Instant::now());
+                        if let Some(ref det) = prof_opt {
                             entry.detail = Some(det.clone());
                         }
+                    }
+                    if let Some(ref det) = prof_opt {
                         // Nếu người dùng đã bấm phóng to avatar trong Lightbox khi `full_avatar`
                         // chưa kịp về: tự động nâng cấp nóng URL của Lightbox lên bản độ phân giải gốc!
                         let full_av = det.full_avatar.trim();
@@ -3597,6 +3620,14 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
                         cx.notify();
                     }
                 }
+                if phases_p1.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                    if let Ok(mut g) = PERSON_INFLIGHT
+                        .get_or_init(|| Mutex::new(HashSet::new()))
+                        .lock()
+                    {
+                        g.remove(&uid_k);
+                    }
+                }
             });
         })
         .detach();
@@ -3604,6 +3635,7 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
         // Pha 2: tải song song ảnh chung + nhóm chung ở nền rồi gộp vào cache.
         let uid_bg = uid.to_string();
         let st = store.clone();
+        let phases_p2 = pending_phases;
         cx.spawn(async move |cx: &mut AsyncApp| {
             let uid_k = uid_bg.clone();
             let (shared_photos, related_gids) = spawn_bg(async move {
@@ -3617,6 +3649,7 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
             .unwrap_or_default();
 
             st.update(cx, |s, cx| {
+                let has_new_extra = !shared_photos.is_empty() || !related_gids.is_empty();
                 if s.session_gen == sess_gen && s.logged_in {
                     if let Ok(mut g) = PERSON_CACHE
                         .get_or_init(|| Mutex::new(HashMap::new()))
@@ -3625,7 +3658,7 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
                         if let Some(entry) = g.get_mut(&uid_k) {
                             entry.shared_photos = shared_photos;
                             entry.related_gids = related_gids;
-                        } else if !shared_photos.is_empty() || !related_gids.is_empty() {
+                        } else if has_new_extra {
                             if g.len() >= MAX_PERSON_CACHE_ENTRIES {
                                 if let Some(evict_k) = g.keys().next().cloned() {
                                     g.remove(&evict_k);
@@ -3635,19 +3668,24 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
                                 uid_k.clone(),
                                 CachedPersonExtra {
                                     detail: None,
+                                    detail_attempted_at: Some(std::time::Instant::now()),
                                     shared_photos,
                                     related_gids,
                                 },
                             );
                         }
                     }
+                    if has_new_extra {
+                        cx.notify();
+                    }
+                }
+                if phases_p2.fetch_sub(1, std::sync::atomic::Ordering::AcqRel) == 1 {
                     if let Ok(mut g) = PERSON_INFLIGHT
                         .get_or_init(|| Mutex::new(HashSet::new()))
                         .lock()
                     {
                         g.remove(&uid_k);
                     }
-                    cx.notify();
                 }
             });
         })
@@ -3659,6 +3697,8 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
 struct PersonCardEditState {
     editing: bool,
     uid: String,
+    epoch: u64,
+    lang: Lang,
     alias_input: Entity<InputState>,
 }
 
@@ -3777,6 +3817,7 @@ pub fn render_person_card(
         .collect();
 
     let can_edit_alias = !is_self && !is_oa && !person.uid.is_empty();
+    let cur_pc_epoch = PERSON_POPUP_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
     let edit_state = window.use_keyed_state("pc-inline-edit-state", cx, |window, cx| {
         let alias_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t(
@@ -3788,15 +3829,33 @@ pub fn render_person_card(
         PersonCardEditState {
             editing: false,
             uid: String::new(),
+            epoch: cur_pc_epoch,
+            lang,
             alias_input,
         }
     });
-    if edit_state.read(cx).uid != person.uid {
+    if edit_state.read(cx).uid != person.uid || edit_state.read(cx).epoch != cur_pc_epoch {
         let uid_now = person.uid.clone();
         edit_state.update(cx, |st, _| {
             st.editing = false;
             st.uid = uid_now;
+            st.epoch = cur_pc_epoch;
         });
+    }
+    if edit_state.read(cx).lang != lang {
+        let inp = edit_state.read(cx).alias_input.clone();
+        inp.update(cx, |s, cx| {
+            s.set_placeholder(
+                t(
+                    lang,
+                    "Nhập tên gợi nhớ (để trống = tên Zalo)…",
+                    "Enter nickname (empty = Zalo name)…",
+                ),
+                window,
+                cx,
+            );
+        });
+        edit_state.update(cx, |st, _| st.lang = lang);
     }
     let is_editing_alias = can_edit_alias && edit_state.read(cx).editing;
 
@@ -4012,7 +4071,7 @@ pub fn render_person_card(
                                     cx,
                                 );
                             }
-                            "escape" => {
+                            "escape" if !inp_key.read(cx).is_composing() => {
                                 cx.stop_propagation();
                                 es_key.update(cx, |st, _| st.editing = false);
                                 st_key.update(cx, |_, cx| cx.notify());
@@ -4999,6 +5058,8 @@ enum GroupEditField {
 struct GroupCardEditState {
     editing: Option<GroupEditField>,
     gid: String,
+    epoch: u64,
+    lang: Lang,
     name_input: Entity<InputState>,
     desc_input: Entity<InputState>,
 }
@@ -5082,6 +5143,7 @@ pub fn render_group_card(
     } else {
         String::new()
     };
+    let cur_gc_epoch = GROUP_POPUP_EPOCH.load(std::sync::atomic::Ordering::Relaxed);
     let gc_edit_state = window.use_keyed_state("gc-inline-edit-state", cx, |window, cx| {
         let name_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t(lang, "Nhập tên nhóm…", "Enter group name…"))
@@ -5093,16 +5155,40 @@ pub fn render_group_card(
         GroupCardEditState {
             editing: None,
             gid: String::new(),
+            epoch: cur_gc_epoch,
+            lang,
             name_input,
             desc_input,
         }
     });
-    if gc_edit_state.read(cx).gid != gid || in_settings || in_members {
+    if gc_edit_state.read(cx).gid != gid
+        || gc_edit_state.read(cx).epoch != cur_gc_epoch
+        || in_settings
+        || in_members
+    {
         let gid_now = gid.clone();
         gc_edit_state.update(cx, |st, _| {
             st.editing = None;
             st.gid = gid_now;
+            st.epoch = cur_gc_epoch;
         });
+    }
+    if gc_edit_state.read(cx).lang != lang {
+        let (ni, di) = {
+            let st = gc_edit_state.read(cx);
+            (st.name_input.clone(), st.desc_input.clone())
+        };
+        ni.update(cx, |s, cx| {
+            s.set_placeholder(t(lang, "Nhập tên nhóm…", "Enter group name…"), window, cx);
+        });
+        di.update(cx, |s, cx| {
+            s.set_placeholder(
+                t(lang, "Nhập mô tả nhóm…", "Enter group description…"),
+                window,
+                cx,
+            );
+        });
+        gc_edit_state.update(cx, |st, _| st.lang = lang);
     }
     let editing_field = if can_edit_meta && !in_settings && !in_members {
         gc_edit_state.read(cx).editing
@@ -5755,7 +5841,7 @@ pub fn render_group_card(
                                         );
                                     }
                                 }
-                                "escape" => {
+                                "escape" if !n_key.read(cx).is_composing() => {
                                     cx.stop_propagation();
                                     es_key.update(cx, |st, _| st.editing = None);
                                     st_key.update(cx, |_, cx| cx.notify());
@@ -5960,7 +6046,7 @@ pub fn render_group_card(
                                             cx,
                                         );
                                     }
-                                    "escape" => {
+                                    "escape" if !d_key.read(cx).is_composing() => {
                                         cx.stop_propagation();
                                         es_key.update(cx, |st, _| st.editing = None);
                                         st_key.update(cx, |_, cx| cx.notify());

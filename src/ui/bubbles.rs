@@ -1589,70 +1589,83 @@ pub fn render_message_row(
                 s.lightbox.is_none() && s.hovered_msg_idx == Some(*idx)
             };
 
-            // Kiểm tra thông báo/thẻ hệ thống nhóm TRƯỚC khi bọc bubble (kể cả tin ZInstant
-            // `chat.webcontent(.v2)` chỉ có nội dung thật sau khi `resolve_rich_for_msg` hydrate xong).
-            let resolved_rich = msg
-                .rich
-                .as_ref()
-                .map(|r| crate::ui::rich::resolve_rich_for_msg(store, &msg, r, cx));
-            if let Some(gk) = crate::ui::rows::detect_group_system_kind_with_rich(
-                &msg,
-                resolved_rich.as_ref().map(|(v, _)| v),
-                lang,
-            ) {
-                return match gk {
-                    crate::ui::rows::GroupSystemKind::GroupCreated => {
-                        crate::ui::chat::render_group_greeting_card(store, pal, lang, cx)
-                    }
-                    crate::ui::rows::GroupSystemKind::AvatarChanged { avatar_url, label } => {
-                        render_group_avatar_changed_card(
-                            store,
-                            &avatar_url,
-                            &label,
-                            chat_w,
-                            pal,
-                            cx,
-                        )
-                    }
-                    crate::ui::rows::GroupSystemKind::Notice(clean_text) => {
-                        let mut cleaned = msg.clone();
-                        cleaned.text = clean_text;
-                        render_system_note(store, &cleaned, chat_w, pal, lang, cx)
-                    }
-                };
-            }
-            // Trong ~80ms đầu khi ZInstant nhóm đang tải `data_url`, không nháy bong bóng xanh lệch phải.
-            if is_group
-                && resolved_rich
-                    .as_ref()
-                    .is_some_and(|(v, pending)| *pending && v.is_empty())
-            {
-                return div().w_full().h(px(18.0)).into_any_element();
-            }
-
-            if *is_sys {
-                return render_system_note(store, &msg, chat_w, pal, lang, cx);
-            }
-
-            // Thẻ chào mừng Greeting Ecard: căn giữa cả dòng không bọc bong bóng thường.
-            if let Some(rich) = msg.rich.as_ref().filter(|r| r.greeting.is_some()) {
-                return div()
-                    .w_full()
-                    .py(px(8.0))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(render_rich_card(store, &msg, rich, pal, window, cx))
-                    .into_any_element();
-            }
-
-            // Thẻ nhắc hẹn (`reminder_of`) — căn giữa dòng chat
-            if let Some(rem) = reminder_of(&msg, lang) {
-                return render_reminder_row(store, *idx, &msg, rem, pal, lang);
-            }
-
             let is_recalled = msg.kind == "recall" || msg.kind == "chat.undo";
+            let is_masked_hidden = msg.hidden && !reveal_hidden_msgs && !is_recalled;
+
+            // Kiểm tra thông báo/thẻ hệ thống nhóm TRƯỚC khi bọc bubble (kể cả tin ZInstant
+            // `chat.webcontent(.v2)` chỉ có nội dung thật sau khi `resolve_rich_for_msg` hydrate xong),
+            // nhưng TUYỆT ĐỐI KHÔNG vượt qua lớp che tin đã thu hồi hoặc tin đang bị ẩn!
+            let resolved_rich = if !is_recalled && !is_masked_hidden {
+                msg.rich
+                    .as_ref()
+                    .map(|r| crate::ui::rich::resolve_rich_for_msg(store, &msg, r, cx))
+            } else {
+                None
+            };
+            if !is_recalled && !is_masked_hidden {
+                if let Some(gk) = crate::ui::rows::detect_group_system_kind_with_rich(
+                    &msg,
+                    resolved_rich.as_ref().map(|(v, _)| v),
+                    is_group,
+                    lang,
+                ) {
+                    return match gk {
+                        crate::ui::rows::GroupSystemKind::GroupCreated => {
+                            let salt = format!("m-{idx}");
+                            crate::ui::chat::render_group_greeting_card(
+                                store, &salt, pal, lang, cx,
+                            )
+                        }
+                        crate::ui::rows::GroupSystemKind::AvatarChanged { avatar_url, label } => {
+                            render_group_avatar_changed_card(
+                                store,
+                                &avatar_url,
+                                &label,
+                                chat_w,
+                                pal,
+                                cx,
+                            )
+                        }
+                        crate::ui::rows::GroupSystemKind::Notice(clean_text) => {
+                            let mut cleaned = msg.clone();
+                            cleaned.text = clean_text;
+                            render_system_note(store, &cleaned, chat_w, pal, lang, cx)
+                        }
+                    };
+                }
+                // Trong ~80ms đầu khi ZInstant nhóm đang tải `data_url`, không nháy bong bóng xanh lệch phải.
+                if is_group
+                    && resolved_rich
+                        .as_ref()
+                        .is_some_and(|(v, pending)| *pending && v.is_empty())
+                {
+                    return div().w_full().h(px(18.0)).into_any_element();
+                }
+
+                if *is_sys {
+                    return render_system_note(store, &msg, chat_w, pal, lang, cx);
+                }
+
+                // Thẻ chào mừng Greeting Ecard: căn giữa cả dòng không bọc bong bóng thường.
+                if let Some(rich) = msg.rich.as_ref().filter(|r| r.greeting.is_some()) {
+                    return div()
+                        .w_full()
+                        .py(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(render_rich_card(store, &msg, rich, pal, window, cx))
+                        .into_any_element();
+                }
+
+                // Thẻ nhắc hẹn (`reminder_of`) — căn giữa dòng chat
+                if let Some(rem) = reminder_of(&msg, lang) {
+                    return render_reminder_row(store, *idx, &msg, rem, pal, lang);
+                }
+            }
+
             let is_sticker_row = !is_recalled
+                && !is_masked_hidden
                 && (msg.sticker.is_some()
                     || msg
                         .attachment
@@ -1661,7 +1674,7 @@ pub fn render_message_row(
                         .is_some());
 
             // Thẻ Bình chọn nhóm (`poll_of`) — căn giữa toàn khung chat.
-            if !is_recalled && !is_sticker_row {
+            if !is_recalled && !is_masked_hidden && !is_sticker_row {
                 if let Some(poll) = poll_of(&msg) {
                     return div()
                         .w_full()
@@ -1689,7 +1702,11 @@ pub fn render_message_row(
             }
 
             // Thẻ sự kiện / kết bạn (`chat.ecard` không có greeting card) — căn giữa như badge hệ thống.
-            if !is_recalled && msg.kind == "chat.ecard" && msg.rich.as_ref().is_none_or(|r| !r.renderable()) {
+            if !is_recalled
+                && !is_masked_hidden
+                && msg.kind == "chat.ecard"
+                && msg.rich.as_ref().is_none_or(|r| !r.renderable())
+            {
                 return render_system_note(store, &msg, chat_w, pal, lang, cx);
             }
 
@@ -1729,8 +1746,6 @@ pub fn render_message_row(
                 && !is_placeholder_text(&single_media_caption);
             let is_media_only = is_single_media && !has_caption && quote.is_none();
             let is_has_media = (is_single_media && !is_media_only) || is_photo_album;
-
-            let is_masked_hidden = msg.hidden && !reveal_hidden_msgs && !is_recalled;
 
             // Nội dung chính trong bong bóng (tin đã ẩn sẽ che gọn bằng nhãn Mắt khi chưa bật chế độ xem tin ẩn).
             let body_el = if is_masked_hidden {
@@ -2453,6 +2468,8 @@ fn render_hover_toolbar(
             Box::new(move |_, _, cx| {
                 st_fwd.update(cx, |s, cx| {
                     s.close_popovers();
+                    s.forward_batch = None;
+                    s.forward_media = None;
                     s.forward_for = Some(idx);
                     s.forward_search.clear();
                     cx.notify();

@@ -70,9 +70,22 @@ pub struct ChatPaneView {
     /// Theo dõi danh sách mục ảo hoá frame trước để `splice` mượt khi chèn tin cũ lên đầu.
     prev_entry_count: usize,
     prev_has_older: bool,
+    prev_has_greeting: bool,
     prev_first_msg_id: String,
     /// Bộ nhớ đệm danh sách mục đã gộp (`build_rows`) để tránh tính lại mỗi frame khi cuộn 120Hz+.
-    cached_entries_key: (String, usize, u64, String, String, bool, bool, bool, Option<(i64, i64)>),
+    cached_entries_key: (
+        String,
+        usize,
+        u64,
+        String,
+        String,
+        bool,
+        bool,
+        bool,
+        bool,
+        usize,
+        Option<(i64, i64)>,
+    ),
     cached_entries: Rc<Vec<ChatListEntry>>,
     /// Đánh dấu người dùng đang cuộn lên trên (dùng hiển thị FAB "Xuống cuối").
     is_scrolled_up: bool,
@@ -186,9 +199,11 @@ impl ChatPaneView {
             |this, input, event: &InputEvent, _window, cx| match event {
                 InputEvent::Change => {
                     let q = input.read(cx).value().to_string();
-                    this.last_chat_search_query = q.clone();
-                    this.search_list_open = !q.trim().is_empty();
-                    chat_actions::run_chat_search(this.store.clone(), q, cx);
+                    if q != this.last_chat_search_query {
+                        this.last_chat_search_query = q.clone();
+                        this.search_list_open = !q.trim().is_empty();
+                        chat_actions::run_chat_search(this.store.clone(), q, cx);
+                    }
                 }
                 InputEvent::PressEnter { shift, .. } => {
                     let delta = if *shift { -1 } else { 1 };
@@ -255,8 +270,21 @@ impl ChatPaneView {
             last_active_tid: None,
             prev_entry_count: 0,
             prev_has_older: false,
+            prev_has_greeting: false,
             prev_first_msg_id: String::new(),
-            cached_entries_key: (String::new(), 0, 0, String::new(), String::new(), false, false, false, None),
+            cached_entries_key: (
+                String::new(),
+                0,
+                0,
+                String::new(),
+                String::new(),
+                false,
+                false,
+                false,
+                false,
+                0,
+                None,
+            ),
             cached_entries: Rc::new(Vec::new()),
             is_scrolled_up: false,
             _subscriptions: subscriptions,
@@ -277,6 +305,7 @@ impl ChatPaneView {
             self.is_scrolled_up = false;
             self.prev_entry_count = 0;
             self.prev_has_older = false;
+            self.prev_has_greeting = false;
             self.prev_first_msg_id.clear();
             if !self.chat_search_input.read(cx).value().is_empty() {
                 self.chat_search_input.update(cx, |inp, cx| {
@@ -437,24 +466,31 @@ impl ChatPaneView {
                 .unwrap_or_default();
             (lid, s.messages_rev)
         };
-        let has_created_card_now = {
+        let (has_created_card_now, hydrated_sys_count) = {
             let s = self.store.read(cx);
-            is_group
-                && s.messages.iter().any(|m| {
-                    let hydrated = m
-                        .rich
-                        .as_ref()
-                        .and_then(|r| crate::ui::rich::peek_hydrated_rich_for_msg(m, r));
-                    matches!(
-                        crate::ui::rows::detect_group_system_kind_with_rich(
-                            m,
-                            hydrated.as_ref(),
-                            lang,
-                        ),
-                        Some(crate::ui::rows::GroupSystemKind::GroupCreated)
-                    )
-                })
+            let mut has_created = false;
+            let mut sys_count = 0usize;
+            for m in &s.messages {
+                let hydrated = m
+                    .rich
+                    .as_ref()
+                    .and_then(|r| crate::ui::rich::peek_hydrated_rich_for_msg(m, r));
+                if let Some(gk) = crate::ui::rows::detect_group_system_kind_with_rich(
+                    m,
+                    hydrated.as_ref(),
+                    is_group,
+                    lang,
+                ) {
+                    sys_count += 1;
+                    if matches!(gk, crate::ui::rows::GroupSystemKind::GroupCreated) {
+                        has_created = true;
+                    }
+                }
+            }
+            (is_group && has_created, sys_count)
         };
+        let has_greeting_now =
+            !has_older && is_group && !loading_chat && !has_created_card_now && msg_count <= 20;
         let cache_key = (
             tid.clone(),
             msg_count,
@@ -463,7 +499,9 @@ impl ChatPaneView {
             last_msg_id,
             is_group,
             has_older,
-            loading_chat || has_created_card_now,
+            loading_chat,
+            has_created_card_now,
+            hydrated_sys_count,
             upload_pair,
         );
         let entries_rebuilt = self.cached_entries_key != cache_key;
@@ -476,7 +514,7 @@ impl ChatPaneView {
             entries.push(ChatListEntry::TopPad);
             if has_older {
                 entries.push(ChatListEntry::LoadOlder);
-            } else if is_group && !loading_chat && !has_created_card_now && msg_count <= 20 {
+            } else if has_greeting_now {
                 entries.push(ChatListEntry::GroupGreeting);
             }
             if rows.is_empty() {
@@ -505,12 +543,21 @@ impl ChatPaneView {
             && first_msg_id != self.prev_first_msg_id
             && total_entries > old_len
             && old_len > 0;
+        let dropped_top_greeting = !thread_switched
+            && !prepended_older
+            && self.prev_has_greeting
+            && !has_greeting_now
+            && old_len == total_entries + 1;
 
         if thread_switched || (self.prev_entry_count <= 3 && msg_count > 0 && at_bottom_store) {
             self.list_state.reset(total_entries);
             self.list_state.set_follow_mode(FollowMode::Tail);
             self.list_state.scroll_to_end();
             self.is_scrolled_up = false;
+        } else if dropped_top_greeting {
+            // `GroupGreeting` nằm cố định ở index 1 (ngay sau `TopPad`): splice đúng `1..2`
+            // thay vì cắt ở đuôi để không làm lệch cache chiều cao các hàng phía dưới.
+            self.list_state.splice(1..2, 0);
         } else if prepended_older {
             // Chèn tin cũ lên đầu danh sách: dùng `splice` và neo lại đúng tin đầu cũ
             // (nằm ngay đáy đoạn tin vừa lazy-load) để người dùng tiếp tục cuộn lên mạch lạc,
@@ -580,6 +627,7 @@ impl ChatPaneView {
         }
         self.prev_entry_count = total_entries;
         self.prev_has_older = has_older;
+        self.prev_has_greeting = has_greeting_now;
         self.prev_first_msg_id = first_msg_id;
 
         let entries_rc = self.cached_entries.clone();
@@ -633,7 +681,7 @@ impl ChatPaneView {
                         .into_any_element()
                 }
                 ChatListEntry::GroupGreeting => {
-                    render_group_greeting_card(&store_item, pal, lang, cx)
+                    render_group_greeting_card(&store_item, "top", pal, lang, cx)
                 }
                 ChatListEntry::Empty => {
                     let empty_msg = if loading_chat {
@@ -2509,6 +2557,7 @@ fn render_empty_pane(
 /// nút `👋 Vẫy tay chào` gửi sticker ngay, dải 5 sticker chào gợi ý & nút mở QR/thông tin nhóm).
 pub(crate) fn render_group_greeting_card(
     store: &Entity<AppStore>,
+    id_salt: &str,
     pal: Palette,
     lang: Lang,
     cx: &mut App,
@@ -2580,7 +2629,9 @@ pub(crate) fn render_group_greeting_card(
     let st_inv = store.clone();
     mem_row = mem_row.child(
         div()
-            .id("grp-greet-invite-btn")
+            .id(ElementId::Name(SharedString::from(format!(
+                "grp-greet-invite-{id_salt}"
+            ))))
             .size(px(32.0))
             .rounded_full()
             .bg(pal.accent_soft)
@@ -2607,7 +2658,9 @@ pub(crate) fn render_group_greeting_card(
     let st_wave = store.clone();
     let wave_stk = first_sticker.clone();
     let wave_btn = div()
-        .id("grp-greet-wave-btn")
+        .id(ElementId::Name(SharedString::from(format!(
+            "grp-greet-wave-{id_salt}"
+        ))))
         .mt(px(4.0))
         .px(px(16.0))
         .py(px(7.0))
@@ -2714,7 +2767,7 @@ pub(crate) fn render_group_greeting_card(
             let sid = stk.id;
             let cid = stk.cat_id;
             let skind = if stk.kind > 0 { stk.kind } else { 7 };
-            let key = format!("grp-greet-stk-{gid}-{idx}-{sid}");
+            let key = format!("grp-greet-stk-{gid}-{id_salt}-{idx}-{sid}");
             let thumb = api::sticker_url(sid, 130);
             strip = strip.child(
                 div()
@@ -2743,7 +2796,7 @@ pub(crate) fn render_group_greeting_card(
     card = card.child(
         div()
             .id(ElementId::Name(SharedString::from(format!(
-                "grp-greet-qr-{gid}"
+                "grp-greet-qr-{gid}-{id_salt}"
             ))))
             .w_full()
             .pt(px(8.0))

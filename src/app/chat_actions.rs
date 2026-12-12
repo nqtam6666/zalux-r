@@ -1074,9 +1074,12 @@ fn select_thread_inner(store: Entity<AppStore>, tid: String, scroll_bottom: bool
         s.chat_search_hits.clear();
         s.chat_search_idx = 0;
         s.poll_modal_open = false;
+        s.reminder_modal_open = false;
+        s.todo_modal_open = false;
         s.select_mode = false;
         s.selected_msgs.clear();
         s.forward_batch = None;
+        s.forward_media = None;
         s.side_ctx = None;
         s.thread_menu = None;
         s.thread_mute_sub = false;
@@ -2248,7 +2251,8 @@ pub fn queue_pending_files(store: Entity<AppStore>, paths: Vec<String>, cx: &mut
             s.sync_active_draft(now_ms());
             cx.emit(AppEvent::FocusComposer);
             cx.notify();
-        } else if skipped_dirs > 0 {
+        }
+        if skipped_dirs > 0 {
             let msg = i18n::t(
                 s.lang(),
                 "Không hỗ trợ kéo-thả thư mục, vui lòng chọn tệp hoặc nén thành .zip",
@@ -3635,27 +3639,59 @@ pub fn delete_selected_msgs(store: Entity<AppStore>, cx: &mut App) {
     };
     cx.spawn(async move |cx: &mut AsyncApp| {
         let tid_bg = tid.clone();
-        let ok = spawn_bg(async move {
+        let total = targets.len();
+        let (ok, last_err) = spawn_bg(async move {
             let mut ok = 0usize;
+            let mut last_err: Option<String> = None;
             for (mid, cid, owner) in targets {
-                if api::delete_for_me(&tid_bg, &mid, &cid, &owner)
-                    .await
-                    .is_ok()
-                {
-                    ok += 1;
+                match api::delete_for_me(&tid_bg, &mid, &cid, &owner).await {
+                    Ok(()) => ok += 1,
+                    Err(e) => last_err = Some(e),
                 }
             }
-            ok
+            (ok, last_err)
         })
         .await
-        .unwrap_or(0);
+        .unwrap_or_else(|e| (0, Some(e.to_string())));
         let valid = cx.update(|cx| {
             let s = store.read(cx);
             s.logged_in && s.session_gen == sess_gen
         });
-        if valid && ok > 0 {
+        if !valid {
+            return;
+        }
+        if ok > 0 {
+            let hidden_cache = spawn_bg(async move {
+                tokio::task::spawn_blocking(|| api::hidden_or_trashed_messages(500))
+                    .await
+                    .unwrap_or_default()
+            })
+            .await
+            .unwrap_or_default();
+            store.update(cx, |s, cx| {
+                if !s.logged_in || s.session_gen != sess_gen {
+                    return;
+                }
+                s.hidden_msgs_cache = hidden_cache;
+                let msg = if total > 1 {
+                    if s.lang().is_en() {
+                        format!("Deleted {ok}/{total} messages · Copies kept in Trash")
+                    } else {
+                        format!("Đã xóa {ok}/{total} tin nhắn · Đã lưu bản sao vào Thùng rác")
+                    }
+                } else if s.lang().is_en() {
+                    "Deleted for me · Copy kept in Trash".to_string()
+                } else {
+                    "Đã xóa ở phía tôi · Đã lưu bản sao vào Thùng rác".to_string()
+                };
+                s.show_toast(msg, ok < total, cx);
+            });
             reload_chat_async(store.clone(), tid, cx).await;
             load_threads_async(store, cx).await;
+        } else if let Some(e) = last_err {
+            store.update(cx, |s, cx| {
+                s.show_toast(e, true, cx);
+            });
         }
     })
     .detach();
@@ -3828,6 +3864,7 @@ pub fn open_forward_for_media_item(
     cli_id: String,
     url: String,
     title: String,
+    is_link: bool,
     from_lightbox: bool,
     cx: &mut App,
 ) {
@@ -3872,6 +3909,7 @@ pub fn open_forward_for_media_item(
                 cli_id: cid.to_string(),
                 url: clean_url.to_string(),
                 title: title.trim().to_string(),
+                is_link,
             });
         }
         cx.notify();
@@ -3931,8 +3969,23 @@ pub fn forward_media_now(
                 if media_bg.url.is_empty() {
                     return Err(e);
                 }
+                let mut ok_any = 0usize;
+                let mut last_err = e;
                 for dest in &targets_bg {
-                    api::save_media_to_cloud(dest, &media_bg.url, &media_bg.title).await?;
+                    let step = if media_bg.is_link {
+                        api::send_text(dest, &media_bg.url).await.map(|_| ())
+                    } else {
+                        api::save_media_to_cloud(dest, &media_bg.url, &media_bg.title)
+                            .await
+                            .map(|_| ())
+                    };
+                    match step {
+                        Ok(()) => ok_any += 1,
+                        Err(err) => last_err = err,
+                    }
+                }
+                if ok_any == 0 {
+                    return Err(last_err);
                 }
             }
             if !note_clean.is_empty() {
@@ -4801,9 +4854,9 @@ pub fn refresh_hidden_msgs_now(store: Entity<AppStore>, cx: &mut App) {
 }
 
 pub fn restore_hidden_msg_now(store: Entity<AppStore>, item: api::HiddenMsgItem, cx: &mut App) {
-    let (logged_in, sess_gen) = {
+    let (logged_in, sess_gen, chat_seq_snap) = {
         let s = store.read(cx);
-        (s.logged_in, s.session_gen)
+        (s.logged_in, s.session_gen, s.chat_seq)
     };
     if !logged_in {
         return;
@@ -4812,14 +4865,14 @@ pub fn restore_hidden_msg_now(store: Entity<AppStore>, item: api::HiddenMsgItem,
         let tid = item.thread_id.clone();
         let res = spawn_bg(async move {
             tokio::task::spawn_blocking(move || {
-                if item.trashed {
+                let updated = if item.trashed {
                     api::set_message_trashed(
                         &item.thread_id,
                         &item.msg_id,
                         &item.cli_id,
                         item.ts,
                         false,
-                    )?;
+                    )?
                 } else {
                     api::set_message_hidden(
                         &item.thread_id,
@@ -4827,7 +4880,10 @@ pub fn restore_hidden_msg_now(store: Entity<AppStore>, item: api::HiddenMsgItem,
                         &item.cli_id,
                         item.ts,
                         false,
-                    )?;
+                    )?
+                };
+                if updated == 0 {
+                    return Err("Không tìm thấy tin nhắn cục bộ để khôi phục".to_string());
                 }
                 let cache = api::hidden_or_trashed_messages(500);
                 let fresh = api::history_local_fresh(&item.thread_id).ok();
@@ -4846,11 +4902,12 @@ pub fn restore_hidden_msg_now(store: Entity<AppStore>, item: api::HiddenMsgItem,
             match res {
                 Ok((cache, fresh)) => {
                     s.hidden_msgs_cache = cache;
-                    if s.active.as_deref() == Some(tid.as_str()) && !s.has_newer {
-                        if let Some(mut list) = fresh {
-                            dedupe_messages(&mut list);
-                            s.messages = list;
-                            api::update_thread_msg_cache(&tid, &s.messages);
+                    if s.active.as_deref() == Some(tid.as_str())
+                        && s.chat_seq == chat_seq_snap
+                        && !s.has_newer
+                    {
+                        if let Some(list) = fresh {
+                            apply_loaded_messages(s, &tid, list, false, cx);
                         }
                     } else {
                         api::invalidate_thread_msg_cache(&tid);

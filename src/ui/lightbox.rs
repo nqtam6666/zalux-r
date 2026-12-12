@@ -81,6 +81,9 @@ fn request_lb_image(
     if let Some(hit) = media_cache::get_cached(clean, width_hint, rot) {
         return Some(hit);
     }
+    if media_cache::is_in_fail_backoff(clean, width_hint, rot, false) {
+        return None;
+    }
     let (tx, rx) = tokio::sync::oneshot::channel::<String>();
     if let Some(hit) = media_cache::request_image(clean.to_string(), width_hint, rot, move |key| {
         let _ = tx.send(key);
@@ -1311,6 +1314,8 @@ impl Render for LightboxView {
             // Trong lúc bản gốc đang giải mã (~20-80ms), hiện tức thì bản preview từ RAM cache
             // (nếu đã mở trong chat) kèm nhãn nhỏ "Đang tải bản gốc…" thay vì khung trống.
             let loaded_orig = request_lb_image(&self.store, &url, 0, rot, cx);
+            let orig_failed = loaded_orig.is_none()
+                && media_cache::is_in_fail_backoff(&url, 0, rot, false);
             let (display_img, loading_hd) = if let Some(img) = loaded_orig {
                 (Some(img), false)
             } else {
@@ -1330,15 +1335,17 @@ impl Render for LightboxView {
                             None
                         }
                     });
-                (preview, true)
+                (preview, !orig_failed)
             };
             if let Some(arc_img) = display_img {
                 let sz = arc_img.size(0);
                 let nat_w = (sz.width.0 as f32).max(1.0);
                 let nat_h = (sz.height.0 as f32).max(1.0);
-                // Giới hạn hệ số phóng mặc định tối đa 2.0x để ảnh nhỏ (như avatar 120–240px)
-                // không bị kéo giãn 6–8 lần gây vỡ hạt mờ nhòe trên màn hình lớn (#38).
-                let fit_scale = (stage_w / nat_w).min(stage_h / nat_h).min(2.0);
+                // Giới hạn hệ số phóng mặc định tối đa 2.0x khi đã nạp xong bản gốc để ảnh nhỏ
+                // (như avatar 120–240px) không bị kéo giãn vỡ hạt; khi đang tải bản gốc tạm thời
+                // vẫn cho preview fill đều khung để tránh giật kích thước khi ảnh HD về.
+                let raw_fit = (stage_w / nat_w).min(stage_h / nat_h);
+                let fit_scale = if loading_hd { raw_fit } else { raw_fit.min(2.0) };
                 let fit_w = (nat_w * fit_scale * zoom_val as f32).max(1.0);
                 let fit_h = (nat_h * fit_scale * zoom_val as f32).max(1.0);
                 let img_radius = if zoom_val <= 1.01 { 10.0 } else { 0.0 };

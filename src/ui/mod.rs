@@ -78,6 +78,8 @@ pub struct RootShell {
     last_compact_sidebar_open: bool,
     local_sidebar_anim_gen: u64,
     local_info_anim_gen: u64,
+    prev_person_open: bool,
+    prev_group_open: bool,
     last_theme: String,
     _subs: Vec<Subscription>,
 }
@@ -246,6 +248,8 @@ impl RootShell {
             last_compact_sidebar_open: false,
             local_sidebar_anim_gen: 0,
             local_info_anim_gen: 0,
+            prev_person_open: false,
+            prev_group_open: false,
             last_theme: initial_theme,
             _subs: subs,
         }
@@ -281,6 +285,7 @@ impl RootShell {
                     || s.sync_open
                     || s.storage_modal_open
                     || s.contact_manager_open.is_some()
+                    || s.label_manager_open
                     || s.profile_modal_open
                     || s.person_card.is_some()
                     || s.group_popup_open
@@ -804,6 +809,7 @@ impl Render for RootShell {
 
         let call_bar = call::render_call_bar(&self.store, window, cx);
 
+        let has_call_bar = call_bar.is_some();
         let mut root = div()
             .id("zalux-root-shell")
             .track_focus(&self.focus_handle)
@@ -996,6 +1002,41 @@ impl Render for RootShell {
 
         // --- Tab nổi cuộc gọi đang diễn ra neo mép phải khung chat (hover bung chi tiết, kéo lên/xuống) ---
         root = root.child(self.call_pill.clone());
+
+        // --- Dropdown Phân loại nổi tầng RootShell (backdrop toàn cửa sổ chặn cả chuột trái/phải,
+        // nằm DƯỚI mọi Context Menu và Modal toàn cục để không bao giờ đè lên Modal/Menu khác) ---
+        {
+            let sidebar_visible = !is_compact || show_sidebar_overlay;
+            let live_vw = f64::from(window.viewport_size().width);
+            let eff_vw = if live_vw > 100.0 { live_vw } else { self.last_viewport.0 };
+            let sb_w = sidebar::compute_sidebar_width(is_compact, eff_vw);
+            let top_px = (if needs_csd { 34.0 } else { 0.0 })
+                + (if has_call_bar { 42.0 } else { 0.0 })
+                + 90.0;
+            let left_px = 64.0 + 10.0;
+            if sidebar_visible {
+                if let Some(ov) = sidebar::render_side_filter_overlay(
+                    &self.store,
+                    left_px,
+                    top_px,
+                    (sb_w - 20.0).max(240.0),
+                    cx,
+                ) {
+                    root = root.child(ov);
+                }
+            }
+        }
+
+        // Theo dõi chu kỳ đóng/mở Popup người / nhóm để tự reset chế độ sửa inline khi đóng bằng Esc/ngoài khung.
+        let person_open_now = person_card.is_some();
+        if self.prev_person_open && !person_open_now {
+            info::mark_person_popup_closed();
+        }
+        self.prev_person_open = person_open_now;
+        if self.prev_group_open && !group_popup_open {
+            info::mark_group_popup_closed();
+        }
+        self.prev_group_open = group_popup_open;
 
         // --- Tầng Popover & Context Menu gốc (không bao giờ bị cắt bởi overflow) ---
         if let Some(m) = menu::render_message_menu(&self.store, window, cx) {

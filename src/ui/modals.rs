@@ -109,7 +109,8 @@ pub struct GlobalModalsView {
     forward_picked: Vec<String>,
     forward_last_key: String,
     forward_list_state: ListState,
-    forward_list_count: usize,
+    forward_list_key: (usize, usize, String),
+    last_lang: Lang,
     // CreateReminderModal & CreateTodoModal
     rem_create_input: Entity<InputState>,
     rem_create_delay_mins: i64,
@@ -186,7 +187,7 @@ impl GlobalModalsView {
         let opt2 = cx.new(|cx| {
             InputState::new(window, cx).placeholder(format!("{} 2", t(lang, "Phương án", "Option")))
         });
-        let poll_option_subs = vec![
+        let mut poll_option_subs = vec![
             cx.subscribe_in(&opt1, window, |_this, _, ev: &InputEvent, _, cx| {
                 if matches!(ev, InputEvent::Change) {
                     cx.notify();
@@ -198,6 +199,24 @@ impl GlobalModalsView {
                 }
             }),
         ];
+        {
+            let mut prev1 = false;
+            poll_option_subs.push(cx.observe(&opt1, move |_, inp, cx| {
+                let non_empty = !inp.read(cx).value().trim().is_empty();
+                if non_empty != prev1 {
+                    prev1 = non_empty;
+                    cx.notify();
+                }
+            }));
+            let mut prev2 = false;
+            poll_option_subs.push(cx.observe(&opt2, move |_, inp, cx| {
+                let non_empty = !inp.read(cx).value().trim().is_empty();
+                if non_empty != prev2 {
+                    prev2 = non_empty;
+                    cx.notify();
+                }
+            }));
+        }
         let poll_add_opt_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(t(
                 lang,
@@ -240,7 +259,8 @@ impl GlobalModalsView {
                 this.forward_picked.clear();
                 this.forward_last_key.clear();
                 this.forward_search_query.clear();
-                this.forward_list_count = 0;
+                this.forward_scope = 0;
+                this.forward_list_key = (0, 0, String::new());
             }
             if !s.poll_modal_open {
                 this.poll_was_open = false;
@@ -463,7 +483,8 @@ impl GlobalModalsView {
             forward_picked: Vec::new(),
             forward_last_key: String::new(),
             forward_list_state: ListState::new(0, ListAlignment::Top, px(240.0)),
-            forward_list_count: 0,
+            forward_list_key: (0, 0, String::new()),
+            last_lang: lang,
             rem_create_input,
             rem_create_delay_mins: 60,
             rem_create_was_open: false,
@@ -712,6 +733,8 @@ impl GlobalModalsView {
             self.forward_last_key = key;
             self.forward_picked.clear();
             self.forward_search_query.clear();
+            self.forward_scope = 0;
+            self.forward_list_key = (0, 0, String::new());
             let search_in = self.forward_search_input.clone();
             let note_in = self.forward_note_input.clone();
             cx.defer_in(window, move |_, window, cx| {
@@ -801,9 +824,10 @@ impl GlobalModalsView {
         let st_close1 = self.store.clone();
         let st_close2 = self.store.clone();
 
-        if self.forward_list_count != targets.len() {
+        let next_list_key = (targets.len(), fwd_scope, q.clone());
+        if self.forward_list_key != next_list_key {
             self.forward_list_state.reset(targets.len());
-            self.forward_list_count = targets.len();
+            self.forward_list_key = next_list_key;
         }
 
         let list_el: AnyElement = if targets.is_empty() {
@@ -1327,8 +1351,17 @@ impl GlobalModalsView {
                                         cx.notify();
                                     }
                                 });
+                            let mut prev_non_empty = false;
+                            let obs = cx.observe(&ent, move |_, inp, cx| {
+                                let non_empty = !inp.read(cx).value().trim().is_empty();
+                                if non_empty != prev_non_empty {
+                                    prev_non_empty = non_empty;
+                                    cx.notify();
+                                }
+                            });
                             this.poll_option_inputs.push(ent);
                             this.poll_option_subs.push(sub);
+                            this.poll_option_subs.push(obs);
                             cx.notify();
                         }
                     });
@@ -4652,6 +4685,92 @@ impl Render for GlobalModalsView {
                 s.label_manager_open,
             )
         };
+
+        if self.last_lang != lang {
+            self.last_lang = lang;
+            let fwd_s = self.forward_search_input.clone();
+            let fwd_n = self.forward_note_input.clone();
+            let pq = self.poll_question_input.clone();
+            let pa = self.poll_add_opt_input.clone();
+            let rem_e = self.rem_edit_input.clone();
+            let rem_c = self.rem_create_input.clone();
+            let todo_c = self.todo_create_input.clone();
+            let lbl_n = self.label_name_input.clone();
+            let atg_s = self.atg_search_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                fwd_s.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(
+                            lang,
+                            "Tìm người nhận, nhóm hoặc Cloud…",
+                            "Search contacts, groups, or Cloud…",
+                        ),
+                        window,
+                        cx,
+                    );
+                });
+                fwd_n.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(
+                            lang,
+                            "Nhập tin nhắn kèm theo (tuỳ chọn)…",
+                            "Add a companion message (optional)…",
+                        ),
+                        window,
+                        cx,
+                    );
+                });
+                pq.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(lang, "Đặt câu hỏi bình chọn…", "Ask a question…"),
+                        window,
+                        cx,
+                    );
+                });
+                pa.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(
+                            lang,
+                            "Tên lựa chọn mới… (Enter để thêm)",
+                            "New option… (Press Enter to add)",
+                        ),
+                        window,
+                        cx,
+                    );
+                });
+                rem_e.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(lang, "Nội dung nhắc hẹn…", "Reminder content…"),
+                        window,
+                        cx,
+                    );
+                });
+                rem_c.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(lang, "Nhập nội dung nhắc hẹn…", "Enter reminder content…"),
+                        window,
+                        cx,
+                    );
+                });
+                todo_c.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(lang, "Nhập nội dung công việc…", "Enter task description…"),
+                        window,
+                        cx,
+                    );
+                });
+                lbl_n.update(cx, |i, cx| {
+                    i.set_placeholder(
+                        t(lang, "Nhập tên thẻ phân loại…", "Enter label name…"),
+                        window,
+                        cx,
+                    );
+                });
+                atg_s.update(cx, |i, cx| {
+                    i.set_placeholder(t(lang, "Tìm nhóm…", "Search groups…"), window, cx);
+                });
+            });
+        }
 
         let mut layers: Vec<AnyElement> = Vec::new();
 

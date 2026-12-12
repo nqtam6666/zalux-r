@@ -1039,6 +1039,7 @@ impl AppStore {
         self.contact_manager_open = None;
         self.logout_confirm = false;
         self.profile_modal_open = false;
+        self.label_manager_open = false;
     }
 
     pub fn show_toast(&mut self, msg: impl Into<String>, error: bool, cx: &mut Context<Self>) {

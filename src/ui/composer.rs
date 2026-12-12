@@ -4,7 +4,7 @@
 //! - Phím gửi tôn trọng `shell_settings.send_on_enter` (`Enter` gửi / `Shift+Enter` xuống dòng,
 //!   hoặc `Ctrl/Cmd+Enter` gửi / `Enter` xuống dòng).
 //! - Dán ảnh/tệp trực tiếp từ clipboard (`on_paste` + `Ctrl/Cmd+V` fallback cho Wayland)
-//!   và kéo-thả tệp từ trình quản lý tệp (`on_drop::<ExternalPaths>`).
+//!   và kéo-thả tệp từ trình quản lý tệp (xử lý tập trung tại `RootShell`).
 //! - Thanh xem trước trả lời (`reply_to`), thanh đính kèm chờ gửi (`pending_attachments`),
 //!   gợi ý `@mention` trong nhóm, gợi ý `:shortcode:` emoji, gợi ý sticker tự động,
 //!   chỉ báo đang soạn tin (`typing_until`).

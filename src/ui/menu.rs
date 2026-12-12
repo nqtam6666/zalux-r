@@ -197,7 +197,9 @@ pub fn menu_items(ctx: &MenuCtx) -> Vec<&'static str> {
     }
     out.push("detail");
     out.push("more");
-    out.push("hidemsg");
+    if !ctx.pending {
+        out.push("hidemsg");
+    }
     out
 }
 
@@ -499,6 +501,7 @@ fn run_msg_action(
         "forward" => {
             store.update(cx, |s, cx| {
                 s.forward_batch = None;
+                s.forward_media = None;
                 s.forward_for = Some(idx);
                 cx.notify();
             });
@@ -633,12 +636,14 @@ pub fn render_message_menu(
     };
 
     let items = menu_items(&ctx);
-    let seps = usize::from(items.contains(&"delete"));
+    let seps = usize::from(items.contains(&"hidemsg")) + usize::from(items.contains(&"delete"));
     let est_h = menu_h(items.len(), seps);
     let (mx, my) = clamp_popover_pos(raw_x + 4.0, raw_y + 4.0, MENU_W, est_h, vp);
 
     let sub_list = more_items(&ctx);
-    let sub_seps = usize::from(sub_list.contains(&"recall"));
+    let sub_has_delete = sub_list.contains(&"delete");
+    let sub_has_recall = sub_list.contains(&"recall");
+    let sub_seps = usize::from(sub_has_delete || sub_has_recall);
     let sub_h = menu_h(sub_list.len(), sub_seps);
     let more_idx = items
         .iter()
@@ -928,6 +933,25 @@ pub fn render_message_menu(
                 ));
             }
             "hidemsg" => {
+                let hide_lbl = if ctx.hidden {
+                    if album_len > 1 {
+                        if lang.is_en() {
+                            format!("Unhide all ({album_len})")
+                        } else {
+                            format!("Bỏ ẩn tất cả ({album_len})")
+                        }
+                    } else {
+                        t(lang, "Bỏ ẩn tin nhắn", "Unhide message").to_string()
+                    }
+                } else if album_len > 1 {
+                    if lang.is_en() {
+                        format!("Hide all ({album_len})")
+                    } else {
+                        format!("Ẩn tất cả ({album_len})")
+                    }
+                } else {
+                    t(lang, "Ẩn tin nhắn", "Hide message").to_string()
+                };
                 panel = panel.child(ctx_sep(pal)).child(ctx_row(
                     "mctx-hide",
                     if ctx.hidden {
@@ -935,11 +959,7 @@ pub fn render_message_menu(
                     } else {
                         IconKind::EyeOff
                     },
-                    if ctx.hidden {
-                        t(lang, "Bỏ ẩn tin nhắn", "Unhide message")
-                    } else {
-                        t(lang, "Ẩn tin nhắn", "Hide message")
-                    },
+                    hide_lbl,
                     false,
                     false,
                     false,
@@ -1034,27 +1054,6 @@ pub fn render_message_menu(
                         move |_, cx| run_msg_action(&st, idx, "detail", mx as f64, my as f64, cx),
                     ));
                 }
-                "hidemsg" => {
-                    sub_panel = sub_panel.child(ctx_row(
-                        "mctx-sub-hide",
-                        if ctx.hidden {
-                            IconKind::Eye
-                        } else {
-                            IconKind::EyeOff
-                        },
-                        if ctx.hidden {
-                            t(lang, "Bỏ ẩn tin nhắn", "Unhide message")
-                        } else {
-                            t(lang, "Ẩn tin nhắn", "Hide message")
-                        },
-                        false,
-                        false,
-                        false,
-                        pal,
-                        None,
-                        move |_, cx| run_msg_action(&st, idx, "hidemsg", mx as f64, my as f64, cx),
-                    ));
-                }
                 "trashmsg" => {
                     let trash_lbl = if album_len > 1 {
                         if lang.is_en() {
@@ -1109,7 +1108,10 @@ pub fn render_message_menu(
                     } else {
                         t(lang, "Thu hồi", "Recall").to_string()
                     };
-                    sub_panel = sub_panel.child(ctx_sep(pal)).child(ctx_row(
+                    if !sub_has_delete {
+                        sub_panel = sub_panel.child(ctx_sep(pal));
+                    }
+                    sub_panel = sub_panel.child(ctx_row(
                         "mctx-sub-recall",
                         IconKind::RotateCw,
                         rec_lbl,
@@ -1995,6 +1997,7 @@ pub fn render_side_context_menu(
                 let cid_f = cli_id.clone();
                 let url_f = url.clone();
                 let name_f = name_hint.clone();
+                let is_link_f = kind == SideMediaKind::Link;
                 panel = panel.child(ctx_row(
                     "sctx-media-forward",
                     IconKind::Forward,
@@ -2012,6 +2015,7 @@ pub fn render_side_context_menu(
                             cid_f.clone(),
                             url_f.clone(),
                             name_f.clone(),
+                            is_link_f,
                             from_lightbox,
                             cx,
                         );
@@ -3444,5 +3448,16 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(menu_items(&sys_ctx), vec!["copy", "detail", "delete"]);
+
+        // Tin nhắn đang chờ gửi (`pending = true`) không hiển thị "Ẩn tin nhắn" / "Xóa" / "Thu hồi".
+        let pending_ctx = MenuCtx {
+            mine: true,
+            pending: true,
+            has_ids: false,
+            ..Default::default()
+        };
+        assert!(!menu_items(&pending_ctx).contains(&"hidemsg"));
+        assert!(!more_items(&pending_ctx).contains(&"delete"));
+        assert!(!more_items(&pending_ctx).contains(&"recall"));
     }
 }

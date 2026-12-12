@@ -2242,6 +2242,11 @@ fn clean_avatar_url(avatar: &str) -> String {
     }
 }
 
+fn user_global_links() -> &'static Mutex<HashMap<String, String>> {
+    static MAP: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Nạp sẵn (name, avatar) vào RAM cache dùng chung cho cả `uid` và `global`.
 pub fn seed_user_mini(uid: &str, global: &str, name: &str, avatar: &str) {
     let av = clean_avatar_url(avatar);
@@ -2250,6 +2255,17 @@ pub fn seed_user_mini(uid: &str, global: &str, name: &str, avatar: &str) {
     } else {
         name.trim().to_string()
     };
+    let uid_k = uid.trim();
+    let glob_k = global.trim();
+    if !uid_k.is_empty() && uid_k != "0" && !glob_k.is_empty() && glob_k != "0" && uid_k != glob_k
+    {
+        if let Ok(mut links) = user_global_links().lock() {
+            if links.len() >= 4096 {
+                links.clear();
+            }
+            links.insert(uid_k.to_string(), glob_k.to_string());
+        }
+    }
     if nm.is_empty() && av.is_empty() {
         return;
     }
@@ -2299,14 +2315,21 @@ pub fn cached_user_mini(uid: &str) -> Option<UserMini> {
         .and_then(|m| m.get(key).cloned())
 }
 
-/// Xoá 1 người dùng khỏi RAM cache mini-profile (vd khi vừa đổi tên gợi nhớ).
+/// Xoá 1 người dùng (cả `uid` lẫn `global_id` liên kết) khỏi RAM cache mini-profile.
 pub fn invalidate_user_mini(uid: &str) {
     let key = uid.trim();
     if key.is_empty() {
         return;
     }
+    let linked_global = user_global_links()
+        .lock()
+        .ok()
+        .and_then(|links| links.get(key).cloned());
     if let Ok(mut map) = user_mini_cache().lock() {
         map.remove(key);
+        if let Some(g) = linked_global {
+            map.remove(&g);
+        }
     }
 }
 
@@ -2314,6 +2337,9 @@ pub fn invalidate_user_mini(uid: &str) {
 pub fn clear_user_mini_cache() {
     if let Ok(mut map) = user_mini_cache().lock() {
         map.clear();
+    }
+    if let Ok(mut links) = user_global_links().lock() {
+        links.clear();
     }
 }
 
@@ -4035,11 +4061,9 @@ pub fn set_message_hidden(
     cli_id: &str,
     ts: i64,
     hidden: bool,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     invalidate_thread_msg_cache(tid);
-    core()
-        .set_message_hidden(tid, msg_id, cli_id, ts, hidden)
-        .map(|_| ())
+    core().set_message_hidden(tid, msg_id, cli_id, ts, hidden)
 }
 
 pub fn set_message_trashed(
@@ -4048,11 +4072,9 @@ pub fn set_message_trashed(
     cli_id: &str,
     ts: i64,
     trashed: bool,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     invalidate_thread_msg_cache(tid);
-    core()
-        .set_message_trashed(tid, msg_id, cli_id, ts, trashed)
-        .map(|_| ())
+    core().set_message_trashed(tid, msg_id, cli_id, ts, trashed)
 }
 
 pub use zalo_app::db::ThreadInteractionStat;
@@ -4567,9 +4589,10 @@ pub async fn sync_cancel() -> Result<Value, String> {
         .map(|_| json!({"ok": true}))
 }
 
-/// Dừng khẩn cấp phiên đồng bộ đang chạy (gửi `CMD_SYNC_RELEASE` trước khi thoát app).
-pub fn force_stop_sync_now() {
-    zalo_app::sync::force_stop(shared().core.as_ref());
+/// Dừng khẩn cấp phiên đồng bộ đang chạy (gửi `CMD_SYNC_RELEASE` không chặn trước khi thoát app).
+/// Trả `true` nếu thực sự có phiên đồng bộ vừa được giải phóng.
+pub fn force_stop_sync_now() -> bool {
+    zalo_app::sync::force_stop(shared().core.as_ref())
 }
 
 pub async fn call_invite(peer_uid: &str, video: bool) -> Result<Value, String> {

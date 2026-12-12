@@ -556,14 +556,24 @@ fn main() {
                             }
                         });
                     }
-                    api::force_stop_sync_now();
+                    let had_sync = api::force_stop_sync_now();
                     system::mark_quitting();
                     for win in cx.windows() {
                         let _ = win.update(cx, |_, window, _| window.remove_window());
                     }
-                    cx.quit();
+                    if had_sync {
+                        cx.spawn(async move |cx: &mut AsyncApp| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(60))
+                                .await;
+                            cx.update(|cx| cx.quit());
+                        })
+                        .detach();
+                    } else {
+                        cx.quit();
+                    }
                     std::thread::spawn(|| {
-                        std::thread::sleep(std::time::Duration::from_millis(120));
+                        std::thread::sleep(std::time::Duration::from_millis(180));
                         std::process::exit(0);
                     });
                 }
@@ -615,9 +625,19 @@ fn main() {
                 let keep_in_tray = store_closed.read(cx).shell_settings.minimize_to_tray
                     && system::SystemManager::tray_available();
                 if cx.windows().is_empty() && (system::is_quitting() || !keep_in_tray) {
-                    api::force_stop_sync_now();
+                    let had_sync = api::force_stop_sync_now();
                     system::mark_quitting();
-                    cx.quit();
+                    if had_sync {
+                        cx.spawn(async move |cx: &mut AsyncApp| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(60))
+                                .await;
+                            cx.update(|cx| cx.quit());
+                        })
+                        .detach();
+                    } else {
+                        cx.quit();
+                    }
                 } else if cx.windows().is_empty() {
                     // Đang thu gọn xuống khay hệ thống: đợi 45s nếu người dùng chưa mở lại thì mới
                     // thu gọn RAM có chọn lọc (giữ avatar + emoji + ảnh màn hình gần nhất để mở lại 0ms).

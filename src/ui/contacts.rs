@@ -2441,9 +2441,11 @@ impl Render for CreateGroupModalView {
             return div().into_any_element();
         }
 
-        if !self.was_open {
+        let freshly_opened = !self.was_open;
+        if freshly_opened {
             self.was_open = true;
             self.selected.clear();
+            self.last_search_query.clear();
             let name_in = self.name_input.clone();
             let search_in = self.search_input.clone();
             cx.defer_in(window, move |_, window, cx| {
@@ -2492,7 +2494,11 @@ impl Render for CreateGroupModalView {
             .filter(|f| self.selected.contains(&f.uid))
             .cloned()
             .collect();
-        let q_raw = self.search_input.read(cx).value().trim().to_string();
+        let q_raw = if freshly_opened {
+            String::new()
+        } else {
+            self.search_input.read(cx).value().trim().to_string()
+        };
         let q_fold = crate::ui::sidebar::fold_vi_search(&q_raw);
         let rows: Vec<api::FriendItem> = friends
             .into_iter()
@@ -3001,9 +3007,11 @@ impl Render for InviteMembersModalView {
             return div().into_any_element();
         }
 
-        if !self.was_open {
+        let freshly_opened = !self.was_open;
+        if freshly_opened {
             self.was_open = true;
             self.selected.clear();
+            self.last_search_query.clear();
             let search_in = self.search_input.clone();
             cx.defer_in(window, move |_, window, cx| {
                 search_in.update(cx, |st, cx| st.set_value("", window, cx));
@@ -3034,7 +3042,11 @@ impl Render for InviteMembersModalView {
             .filter(|f| self.selected.contains(&f.uid))
             .cloned()
             .collect();
-        let q_raw = self.search_input.read(cx).value().trim().to_string();
+        let q_raw = if freshly_opened {
+            String::new()
+        } else {
+            self.search_input.read(cx).value().trim().to_string()
+        };
         let q_fold = crate::ui::sidebar::fold_vi_search(&q_raw);
         let rows: Vec<api::FriendItem> = friends
             .into_iter()
