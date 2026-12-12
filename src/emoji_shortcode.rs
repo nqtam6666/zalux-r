@@ -41,7 +41,6 @@ const EMOTICONS: &[(&str, &str)] = &[
     (":p", "😛"),
     (":-p", "😛"),
     (";p", "😜"),
-    (":3", "😗"),
     (":*", "😘"),
     (":-*", "😘"),
     (":$", "😳"),
@@ -162,6 +161,7 @@ fn is_emoji_char(ch: char) -> bool {
 }
 
 /// Ranh giới trái hợp lệ cho shortcode: đầu chuỗi, khoảng trắng, hoặc ký tự emoji đứng ngay trước.
+#[allow(dead_code)]
 fn valid_left_boundary(prefix: &str) -> bool {
     match prefix.chars().next_back() {
         None => true,
@@ -172,6 +172,7 @@ fn valid_left_boundary(prefix: &str) -> bool {
 /// Tự động đổi mã shortcode ngay lập tức khi vừa gõ xong ký tự cuối (KHÔNG cần bấm Space!),
 /// tuân thủ ranh giới từ để `"12:30"`, `"http://..."`, `"foo:bar"` không bị đổi nhầm,
 /// và hỗ trợ gõ nối chuỗi tiền tố `:)` → `🙂` rồi gõ tiếp `)` → `😂` (`:))`), `:(` → `🙁` + `(` → `😭` (`:((`).
+#[allow(dead_code)]
 pub fn convert_instant_shortcode(draft: &str) -> Option<String> {
     if draft.is_empty() {
         return None;
@@ -289,6 +290,7 @@ pub fn to_zalo_wire_emoticons(text: &str) -> String {
 
 /// Tự động đổi mã shortcode ngay trước dấu cách / xuống dòng vừa gõ (vd `"Chào :D "` → `"Chào 😄 "`).
 /// Trả `None` nếu không có gì cần đổi (0 cấp phát thừa khi gõ chữ bình thường).
+#[allow(dead_code)]
 pub fn convert_trailing_shortcode(draft: &str) -> Option<String> {
     let last = draft.chars().next_back()?;
     if last != ' ' && last != '\n' {
@@ -404,9 +406,11 @@ mod tests {
         assert_eq!(convert_instant_shortcode("https://zalo.me:8080"), None);
         // Wire emoticons khi gửi lên server Zalo.
         assert_eq!(to_zalo_wire_emoticons("Ê 😮 😄 😂 ❤️ 👍"), "Ê :o :D :)) /-heart /-strong");
-        // `:v` (Pac-Man Zalo) không bị đổi nhầm sang `😏` trong ô soạn tin hay khi gửi.
+        // `:v` (Pac-Man Zalo) và `:3` (mặt mèo đỏ má) không bị đổi nhầm sang 😏/😗.
         assert_eq!(convert_instant_shortcode(":v"), None);
         assert_eq!(convert_trailing_shortcode("haha :v "), None);
-        assert_eq!(convert_all_shortcodes("haha :v"), "haha :v");
+        assert_eq!(lookup_shortcode(":v"), None);
+        assert_eq!(lookup_shortcode(":3"), None);
+        assert_eq!(convert_all_shortcodes("haha :v :3"), "haha :v :3");
     }
 }
