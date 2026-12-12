@@ -453,19 +453,19 @@ impl AppCore {
                 })
                 .collect();
             g_list.sort_by(|a, b| b.0.cmp(&a.0));
-            g_list.truncate(5);
+            g_list.truncate(10);
             if !g_list.is_empty() {
                 let mut set = tokio::task::JoinSet::new();
                 for (_, gid) in g_list {
                     self.mark_group_hist(&gid);
                     let core = self.clone();
                     set.spawn(async move {
-                        let ok = core.sync_group_history_catchup(&gid, 40).await.is_some();
+                        let ok = core.sync_group_history_catchup(&gid, 100).await.is_some();
                         (gid, ok)
                     });
                 }
                 let mut completed_gids = Vec::new();
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(4), async {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(8), async {
                     while let Some(joined) = set.join_next().await {
                         if let Ok((done_gid, true)) = joined {
                             completed_gids.push(done_gid);

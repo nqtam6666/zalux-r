@@ -533,6 +533,14 @@ impl AppCore {
         }
     }
 
+    /// Ghi nhận mốc vừa mở/kéo hàng đợi tin nhắn offline (vd. từ `open_queues` lúc kết nối WS)
+    /// để `request_old_messages` không gửi trùng ngay lập tức khi `threads()` chạy song song.
+    pub(crate) fn note_old_msg_requested(&self, cmd: u16) {
+        if let Ok(mut m) = Self::lock(&self.old_msg_req_last) {
+            m.insert(cmd, std::time::Instant::now());
+        }
+    }
+
     /// Ghi nhận các queue OA/ZNS (`512..=529`, vd `513_0`, `516_0`, `518_0`) từ handshake `qCmds`.
     pub(crate) fn set_oa_ws_queues(&self, queues: Vec<(u16, u8)>) {
         if let Ok(mut slot) = self.oa_ws_queues.lock() {

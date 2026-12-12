@@ -285,8 +285,11 @@ async fn session_loop(
                     Some((cmd, sub, body)) => {
                         // Lệnh từ UI (vd. requestOldReactions, requestOldMessages): nếu là lệnh
                         // queue có `reqId` thì đăng ký vào `pending_queues` để tự kéo trang tiếp
-                        // khi server trả `more: 1`. Socket đứt -> thoát session_loop để reconnect sạch.
-                        register_pending_queue(&mut pending_queues, cmd, sub, &body);
+                        // khi server trả `more: 1`. Nếu cùng `(cmd, sub)` đang phân trang dở thì
+                        // bỏ qua gói `first: true` trùng để không ghi đè cursor `_q_{cmd}_{sub}`.
+                        if !register_pending_queue(&mut pending_queues, cmd, sub, &body) {
+                            continue;
+                        }
                         if let Err(e) = conn.send_cmd(cmd, sub, &body).await {
                             eprintln!("[live] gửi lệnh cmd={cmd} sub={sub} lỗi: {e}");
                             break Outcome::Closed { received };
@@ -406,26 +409,35 @@ struct QueueReq {
     sub: u8,
     page: u32,
     last_id: String,
+    updated_at: Instant,
 }
 
 const MAX_QUEUE_PAGES: u32 = 25;
+/// Queue tin nhắn offline 1-1 (`510`), nhóm (`511`) và OA (`512..=529`):
+/// sau khi tắt máy qua đêm ở tài khoản nhiều nhóm đông người có thể vượt xa 25 trang
+/// (~250–500 tin), nên cần trần phân trang rộng tương đương queue cảm xúc để không cắt sớm.
+const MAX_MSG_QUEUE_PAGES: u32 = 150;
 /// Queue cảm xúc lịch sử (`cmd 610` 1-1 / `cmd 611` nhóm) chứa nhiều lượt thả cảm xúc nhỏ trên
 /// mọi nhóm/hội thoại nên cần trần phân trang rộng hơn để không bị cắt sớm sau khi đồng bộ mới.
 const MAX_REACTION_QUEUE_PAGES: u32 = 150;
+/// Cửa sổ chống gửi trùng `first: true` khi cùng `(cmd, sub)` đang phân trang dở.
+const QUEUE_INFLIGHT_DEDUP_SECS: u64 = 15;
 
 /// Đăng ký một lệnh queue gửi qua `ws_out` (500..=599 cho tin nhắn/OA, 610/611 cho reaction)
 /// vào `pending_queues` để `next_queue_page` tự phân trang nếu server trả `more: 1`.
+/// Trả về `false` nếu cùng `(cmd, sub)` đang phân trang dở trong cửa sổ dedup để tránh gửi trùng
+/// làm ghi đè cursor `_q_{cmd}_{sub}`.
 fn register_pending_queue(
     pending: &mut std::collections::HashMap<String, QueueReq>,
     cmd: u16,
     sub: u8,
     body: &str,
-) {
+) -> bool {
     if !((500..=599).contains(&cmd) || matches!(cmd, 610 | 611)) {
-        return;
+        return true;
     }
     let Ok(v) = serde_json::from_str::<Value>(body) else {
-        return;
+        return true;
     };
     let req_id = id_str(
         v.get("req_id")
@@ -434,7 +446,20 @@ fn register_pending_queue(
             .or_else(|| v.pointer("/data/reqId")),
     );
     if req_id.is_empty() {
-        return;
+        return true;
+    }
+    let qkey = format!("_q_{cmd}_{sub}");
+    let is_first = v
+        .get("first")
+        .or_else(|| v.pointer("/data/first"))
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    if is_first {
+        if let Some(active) = pending.get(&qkey) {
+            if active.updated_at.elapsed() < Duration::from_secs(QUEUE_INFLIGHT_DEDUP_SECS) {
+                return false;
+            }
+        }
     }
     let last_id = {
         let lid = id_str(v.get("lastId").or_else(|| v.pointer("/data/lastId")));
@@ -449,9 +474,11 @@ fn register_pending_queue(
         sub,
         page: 0,
         last_id,
+        updated_at: Instant::now(),
     };
-    pending.insert(format!("_q_{cmd}_{sub}"), req.clone());
+    pending.insert(qkey, req.clone());
     pending.insert(req_id, req);
+    true
 }
 
 /// Mở các queue server yêu cầu (`qCmds`/`ctrl_qCmds`) để nhận push realtime.
@@ -532,12 +559,18 @@ async fn open_queues(
                 sub,
                 page: 0,
                 last_id: "1".to_string(),
+                updated_at: Instant::now(),
             };
             pending.insert(format!("_q_{cmd}_{sub}"), req.clone());
             pending.insert(req_id, req);
         }
         match conn.send_cmd(cmd, sub, &body.to_string()).await {
-            Ok(()) => eprintln!("[live] mở queue {name} cmd={cmd} sub={sub}"),
+            Ok(()) => {
+                if (510..=529).contains(&cmd) {
+                    core.note_old_msg_requested(cmd);
+                }
+                eprintln!("[live] mở queue {name} cmd={cmd} sub={sub}");
+            }
             Err(e) => eprintln!("[live] mở queue {name} lỗi: {e}"),
         }
     }
@@ -581,6 +614,7 @@ fn next_queue_page(
                 sub: hdr_sub,
                 page: 0,
                 last_id: "1".to_string(),
+                updated_at: Instant::now(),
             })
         })
     } else {
@@ -588,6 +622,8 @@ fn next_queue_page(
     }?;
     let max_pages = if matches!(prev.cmd, 610 | 611) {
         MAX_REACTION_QUEUE_PAGES
+    } else if (510..=529).contains(&prev.cmd) {
+        MAX_MSG_QUEUE_PAGES
     } else {
         MAX_QUEUE_PAGES
     };
@@ -615,7 +651,16 @@ fn next_queue_page(
         })
         .cloned()
         .or_else(|| {
-            for key in ["reacts", "reactGroups"] {
+            for key in [
+                "msgs",
+                "groupMsgs",
+                "pageMsgs",
+                "oaMsgs",
+                "znsMsgs",
+                "officialMsgs",
+                "reacts",
+                "reactGroups",
+            ] {
                 if let Some(last_item) = data
                     .get(key)
                     .and_then(|x| x.as_array())
@@ -664,6 +709,7 @@ fn next_queue_page(
         sub: prev.sub,
         page: prev.page + 1,
         last_id: last_action_id,
+        updated_at: Instant::now(),
     };
     pending.insert(format!("_q_{}_{}", prev.cmd, prev.sub), next_req.clone());
     pending.insert(next_req_id, next_req);
@@ -2625,6 +2671,7 @@ mod tests {
                 sub: 1,
                 page: 0,
                 last_id: "0".to_string(),
+                updated_at: Instant::now(),
             },
         );
         let mut nreq = 1u32;
@@ -2655,6 +2702,39 @@ mod tests {
     }
 
     #[test]
+    fn next_queue_page_paginates_past_25_pages_and_falls_back_to_msg_cursor() {
+        let mut pending = std::collections::HashMap::new();
+        pending.insert(
+            "req_30".to_string(),
+            QueueReq {
+                cmd: 511,
+                sub: 1,
+                page: 30,
+                last_id: "8000".to_string(),
+                updated_at: Instant::now(),
+            },
+        );
+        let mut nreq = 31u32;
+        // Không có lastActionId/queueStatus, chỉ có groupMsgs + more=1 -> phải fallback sang msgId cuối.
+        let resp = json!({
+            "data": {
+                "reqId": "req_30",
+                "more": 1,
+                "groupMsgs": [
+                    { "msgId": "8001" },
+                    { "msgId": "8002" }
+                ]
+            }
+        });
+        let (cmd, sub, body) = next_queue_page(&mut pending, &resp, &mut nreq)
+            .expect("cmd 511 ở trang 30 phải tiếp tục phân trang và fallback sang msgId cuối");
+        assert_eq!((cmd, sub), (511, 1));
+        let parsed: Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(parsed["lastId"], "8002");
+        assert_eq!(parsed["first"], false);
+    }
+
+    #[test]
     fn register_pending_queue_tracks_ws_out_old_messages_for_pagination() {
         let mut pending = std::collections::HashMap::new();
         let body = json!({
@@ -2664,8 +2744,22 @@ mod tests {
             "preIds": []
         })
         .to_string();
-        register_pending_queue(&mut pending, 510, 1, &body);
+        assert!(register_pending_queue(&mut pending, 510, 1, &body));
         assert!(pending.contains_key("old_510_12345"));
+
+        // Lệnh first=true trùng trên cùng (510, 1) khi đang phân trang phải bị bỏ qua để không đè cursor.
+        let dup_body = json!({
+            "first": true,
+            "reqId": "old_510_99999",
+            "lastId": "1",
+            "preIds": []
+        })
+        .to_string();
+        assert!(
+            !register_pending_queue(&mut pending, 510, 1, &dup_body),
+            "không được ghi đè queue 510 đang phân trang dở"
+        );
+        assert!(!pending.contains_key("old_510_99999"));
 
         let mut nreq = 0u32;
         let resp = json!({
