@@ -1,0 +1,47 @@
+name: Đề xuất tính năng (Feature Request)
+description: Đề xuất tính năng mới hoặc cải tiến giao diện/trải nghiệm sử dụng Zalux
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Cảm ơn bạn đã góp ý cho Zalux!
+        Lưu ý: Theo chính sách [Anti-Abuse](../../CONTRIBUTING.md), dự án **không tiếp nhận** các tính năng spam, gửi tin nhắn hàng loạt hoặc tự động hoá nuôi tài khoản.
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Vấn đề hoặc nhu cầu thực tế
+      description: Tính năng này giúp giải quyết bất tiện nào trong quá trình sử dụng hằng ngày của bạn?
+      placeholder: "Ví dụ: Khi bật tự khởi động cùng máy, tôi muốn Zalux chỉ nằm gọn dưới khay hệ thống..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: solution
+    attributes:
+      label: Đề xuất giải pháp / hành vi mong muốn
+      description: Mô tả cụ thể cách tính năng nên hoạt động (UI, phím tắt, tuỳ chọn trong Cài đặt...)
+    validations:
+      required: true
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Nền tảng áp dụng
+      options:
+        - Tất cả (Linux / Windows / macOS)
+        - Linux
+        - Windows
+        - macOS
+    validations:
+      required: false
+
+  - type: textarea
+    id: extra
+    attributes:
+      label: Minh hoạ / Ghi chú bổ sung (tuỳ chọn)
+      description: Đính kèm ảnh mockup, tham khảo từ Zalo PC/ứng dụng khác hoặc chi tiết kỹ thuật nếu có
+    validations:
+      required: false
