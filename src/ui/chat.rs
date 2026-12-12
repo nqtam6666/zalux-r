@@ -16,9 +16,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnimationExt as _, AnyElement, App, Context, ElementId, Entity, Focusable, FollowMode,
-    FontWeight, ImageSource, ListAlignment, ListOffset, ListScrollEvent, ListState, MouseButton,
-    ObjectFit, Render, SharedString, Subscription, Window, div, img, list, px,
+    AnimationExt as _, AnyElement, App, Context, ElementId, Entity, ExternalPaths, Focusable,
+    FollowMode, FontWeight, ImageSource, ListAlignment, ListOffset, ListScrollEvent, ListState,
+    MouseButton, ObjectFit, Render, SharedString, Subscription, Window, div, img, list, px,
 };
 use gpui_component::Sizable;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -906,7 +906,8 @@ impl ChatPaneView {
             composer
         };
 
-        // 7. Root ChatPane + Dropdown ChatMenu phủ góc trên phải
+        // 7. Root ChatPane + kéo-thả tệp/ảnh trên toàn khung hội thoại (#29) + Dropdown ChatMenu
+        let store_drop = self.store.clone();
         let mut root = div()
             .id("chat-pane")
             .relative()
@@ -916,6 +917,20 @@ impl ChatPaneView {
             .bg(pal.chat_bg)
             .flex()
             .flex_col()
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.bg(pal.accent_soft).border_2().border_color(pal.accent)
+            })
+            .on_drop::<ExternalPaths>(move |paths, _window, cx| {
+                let list: Vec<String> = paths
+                    .paths()
+                    .iter()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if !list.is_empty() {
+                    chat_actions::queue_pending_files(store_drop.clone(), list, cx);
+                }
+            })
             .child(header)
             .when_some(search_bar, |el, bar| el.child(bar))
             .when_some(pinned_bar, |el, bar| el.child(bar))

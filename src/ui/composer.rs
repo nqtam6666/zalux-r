@@ -17,8 +17,7 @@ use std::time::{Duration, Instant};
 
 use gpui::prelude::*;
 use gpui::{
-    AnimationExt as _, AnyElement, App, BoxShadow, ClipboardEntry, Context, Entity, ExternalPaths,
-    Focusable as _,
+    AnimationExt as _, AnyElement, App, BoxShadow, ClipboardEntry, Context, Entity, Focusable as _,
     FontStyle, FontWeight, HighlightStyle, ImageSource, KeyDownEvent, MouseButton, ObjectFit,
     Render, SharedString, StrikethroughStyle, Subscription, UnderlineStyle, Window, div, img,
     linear_color_stop, linear_gradient, point, px,
@@ -2652,7 +2651,6 @@ impl Render for ComposerView {
         }
         let mention_ctx = mention_ctx.filter(|(at_pos, _, _, _)| self.mention_dismissed_at != Some(*at_pos));
 
-        let store_drop = self.store.clone();
         let store_paste = self.store.clone();
         let input_paste = self.draft_input.clone();
         let view_paste = cx.entity().downgrade();
@@ -2673,20 +2671,6 @@ impl Render for ComposerView {
             .pt(px(4.0))
             .pb(px(12.0))
             .bg(pal.chat_bg)
-            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style.bg(pal.accent_soft).border_2().border_color(pal.accent)
-            })
-            .on_drop::<ExternalPaths>(move |paths, _window, cx| {
-                let list: Vec<String> = paths
-                    .paths()
-                    .iter()
-                    .map(|p| p.to_string_lossy().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect();
-                if !list.is_empty() {
-                    chat_actions::queue_pending_files(store_drop.clone(), list, cx);
-                }
-            })
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             // Chặn trực tiếp GPUI actions của `Textarea` ở pha capture (giống `list_popup.rs`
             // trong `gpui-component`) để ↑/↓ đổi người, Tab/Enter chọn người mà KHÔNG gửi nhầm tin nhắn!

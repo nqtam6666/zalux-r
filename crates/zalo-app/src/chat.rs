@@ -5392,13 +5392,26 @@ impl AppCore {
             .get(uid)
             .cloned()
             .ok_or_else(|| "Không tải được hồ sơ người dùng".to_string())?;
-        // Bổ sung thông tin mở rộng (ảnh bìa, tiểu sử, SĐT, ngày sinh) từ profile/extra nếu có.
-        if let Ok(extra) = self.profile_extra(uid).await {
+        // Nếu `uid` truyền vào là `globalId` hoặc chuỗi không thuần số, ưu tiên `uid` chuẩn
+        // đã phân giải trong `prof` trước khi gọi `profile_extra` & `full_avatar_url`.
+        let resolved_uid = prof
+            .get("uid")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+            .unwrap_or(uid)
+            .to_string();
+        // Gọi song song `profile_extra` và `full_avatar_url` thay vì tuần tự để giảm 50% độ trễ mở thẻ hồ sơ.
+        let (extra_res, full_av_res) = tokio::join!(
+            self.profile_extra(&resolved_uid),
+            self.full_avatar_url(&resolved_uid),
+        );
+        if let Ok(extra) = extra_res {
             merge_profile_extra(&mut prof, &extra);
         }
         // Lưu ảnh gốc (`full_avatar`) riêng cho Lightbox phóng to, giữ nguyên `avatar` vuông đã cắt
         // của Zalo (`getprofiles/v2`) cho vòng tròn đại diện; chỉ fallback sang `full_avatar` khi thiếu.
-        if let Ok(full_av) = self.full_avatar_url(uid).await {
+        if let Ok(full_av) = full_av_res {
             if !full_av.is_empty() {
                 if let Some(obj) = prof.as_object_mut() {
                     let has_cropped = obj
@@ -5439,8 +5452,12 @@ impl AppCore {
         .map_err(|e| e.to_string())?;
         let url = raw
             .pointer("/data/full_avatar")
+            .or_else(|| raw.pointer("/data/fullAvatar"))
+            .or_else(|| raw.pointer("/data/avatar_full"))
             .or_else(|| raw.get("full_avatar"))
+            .or_else(|| raw.get("fullAvatar"))
             .or_else(|| raw.pointer("/data/avatar"))
+            .or_else(|| raw.pointer("/data/url"))
             .and_then(|v| v.as_str())
             .map(clean_media_url)
             .unwrap_or_default();
@@ -6247,6 +6264,7 @@ impl AppCore {
         )
         .await
         .map_err(|e| e.to_string())?;
+        check_zalo_ec(&raw, "Tạo nhóm")?;
         let gid = id_text(raw.pointer("/data/groupId").or_else(|| raw.get("groupId")));
         if !gid.is_empty() {
             let gid = normalize_group_id(&gid);

@@ -886,11 +886,11 @@ pub fn render_avatar(
 ) -> AnyElement {
     let clean_url = url.trim();
     let usable_url = !clean_url.is_empty() && !clean_url.ends_with("/default");
-    // Thống nhất 1 bucket duy nhất (128px @2x cho mọi avatar 24..64px) và cắt vuông 1:1 ở giữa
-    // -> 100% cache hit giữa Rail, Sidebar, Header, Bong bóng, Danh bạ & Group Stack,
-    // đồng thời đảm bảo `rounded_full()` trong GPUI luôn tròn đều với mọi ảnh không vuông.
+    // Dùng bucket `128px` cho avatar nhỏ (< 64px: Rail, Sidebar, Header, Bong bóng)
+    // và bucket `256px` cho avatar lớn (>= 64px: thẻ hồ sơ 84px @2x = 168px) để ảnh luôn sắc nét (#38).
+    let bucket = if size_px >= 64.0 { 256 } else { 128 };
     let loaded = if usable_url {
-        request_avatar_image_for_store(store, clean_url, 128, cx)
+        request_avatar_image_for_store(store, clean_url, bucket, cx)
     } else {
         None
     };

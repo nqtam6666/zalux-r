@@ -3545,8 +3545,9 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
         return CachedPersonExtra::default();
     }
     let cache = PERSON_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    if let Ok(g) = cache.lock() {
-        if let Some(hit) = g.get(uid) {
+    let cached_hit = cache.lock().ok().and_then(|g| g.get(uid).cloned());
+    if let Some(ref hit) = cached_hit {
+        if hit.detail.is_some() {
             return hit.clone();
         }
     }
@@ -3556,21 +3557,81 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
         .map(|mut g| g.insert(uid.to_string()))
         .unwrap_or(false);
     if should_fetch {
+        // Pha 1: tải `user_profile` (có `full_avatar` & ảnh bìa) độc lập để trả kết quả ngay,
+        // không bị nghẽn bởi `api::media` / `api::related_groups`.
+        let uid_p = uid.to_string();
+        let st_p = store.clone();
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let uid_k = uid_p.clone();
+            let prof_opt = spawn_bg(async move { api::user_profile(&uid_p).await.ok() })
+                .await
+                .ok()
+                .flatten();
+
+            st_p.update(cx, |s, cx| {
+                if s.session_gen == sess_gen && s.logged_in {
+                    if let Some(ref det) = prof_opt {
+                        if let Ok(mut g) = PERSON_CACHE
+                            .get_or_init(|| Mutex::new(HashMap::new()))
+                            .lock()
+                        {
+                            if g.len() >= MAX_PERSON_CACHE_ENTRIES && !g.contains_key(&uid_k) {
+                                if let Some(evict_k) = g.keys().next().cloned() {
+                                    g.remove(&evict_k);
+                                }
+                            }
+                            let entry = g.entry(uid_k.clone()).or_default();
+                            entry.detail = Some(det.clone());
+                        }
+                        // Nếu người dùng đã bấm phóng to avatar trong Lightbox khi `full_avatar`
+                        // chưa kịp về: tự động nâng cấp nóng URL của Lightbox lên bản độ phân giải gốc!
+                        let full_av = det.full_avatar.trim();
+                        if !full_av.is_empty() {
+                            let low_av = det.avatar.trim();
+                            let thread_av = s
+                                .threads
+                                .iter()
+                                .find(|t| t.id == uid_k && !t.group)
+                                .map(|t| t.avatar.trim().to_string())
+                                .unwrap_or_default();
+                            let person_av = s
+                                .person_card
+                                .as_ref()
+                                .filter(|p| p.uid == uid_k)
+                                .map(|p| p.avatar.trim().to_string())
+                                .unwrap_or_default();
+                            if let Some(lb) = s.lightbox.as_mut() {
+                                for it in lb.items.iter_mut() {
+                                    let cur = it.url.trim();
+                                    let is_same_avatar = !cur.is_empty()
+                                        && cur != full_av
+                                        && (cur == low_av
+                                            || (!thread_av.is_empty() && cur == thread_av)
+                                            || (!person_av.is_empty() && cur == person_av));
+                                    if is_same_avatar {
+                                        it.url = full_av.to_string();
+                                    }
+                                }
+                            }
+                        }
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+
+        // Pha 2: tải song song ảnh chung + nhóm chung ở nền rồi gộp vào cache.
         let uid_bg = uid.to_string();
         let st = store.clone();
         cx.spawn(async move |cx: &mut AsyncApp| {
             let uid_k = uid_bg.clone();
-            let extra = spawn_bg(async move {
-                let (prof, media, groups) = tokio::join!(
-                    api::user_profile(&uid_bg),
+            let (shared_photos, related_gids) = spawn_bg(async move {
+                let (media, groups) = tokio::join!(
                     api::media(&uid_bg),
                     api::related_groups(&uid_bg),
                 );
-                CachedPersonExtra {
-                    detail: prof.ok(),
-                    shared_photos: media.photos,
-                    related_gids: groups.unwrap_or_default(),
-                }
+                (media.photos, groups.unwrap_or_default())
             })
             .await
             .unwrap_or_default();
@@ -3581,12 +3642,24 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
                         .get_or_init(|| Mutex::new(HashMap::new()))
                         .lock()
                     {
-                        if g.len() >= MAX_PERSON_CACHE_ENTRIES && !g.contains_key(&uid_k) {
-                            if let Some(evict_k) = g.keys().next().cloned() {
-                                g.remove(&evict_k);
+                        if let Some(entry) = g.get_mut(&uid_k) {
+                            entry.shared_photos = shared_photos;
+                            entry.related_gids = related_gids;
+                        } else if !shared_photos.is_empty() || !related_gids.is_empty() {
+                            if g.len() >= MAX_PERSON_CACHE_ENTRIES {
+                                if let Some(evict_k) = g.keys().next().cloned() {
+                                    g.remove(&evict_k);
+                                }
                             }
+                            g.insert(
+                                uid_k.clone(),
+                                CachedPersonExtra {
+                                    detail: None,
+                                    shared_photos,
+                                    related_gids,
+                                },
+                            );
                         }
-                        g.insert(uid_k.clone(), extra);
                     }
                     if let Ok(mut g) = PERSON_INFLIGHT
                         .get_or_init(|| Mutex::new(HashSet::new()))
@@ -3600,7 +3673,7 @@ fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &
         })
         .detach();
     }
-    CachedPersonExtra::default()
+    cached_hit.unwrap_or_default()
 }
 
 pub fn render_person_card(

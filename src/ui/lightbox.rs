@@ -1336,7 +1336,9 @@ impl Render for LightboxView {
                 let sz = arc_img.size(0);
                 let nat_w = (sz.width.0 as f32).max(1.0);
                 let nat_h = (sz.height.0 as f32).max(1.0);
-                let fit_scale = (stage_w / nat_w).min(stage_h / nat_h);
+                // Giới hạn hệ số phóng mặc định tối đa 2.0x để ảnh nhỏ (như avatar 120–240px)
+                // không bị kéo giãn 6–8 lần gây vỡ hạt mờ nhòe trên màn hình lớn (#38).
+                let fit_scale = (stage_w / nat_w).min(stage_h / nat_h).min(2.0);
                 let fit_w = (nat_w * fit_scale * zoom_val as f32).max(1.0);
                 let fit_h = (nat_h * fit_scale * zoom_val as f32).max(1.0);
                 let img_radius = if zoom_val <= 1.01 { 10.0 } else { 0.0 };

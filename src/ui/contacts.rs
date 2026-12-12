@@ -2370,13 +2370,10 @@ impl CreateGroupModalView {
             cx.notify();
         }));
         subs.push(
-            cx.subscribe_in(&name_input, window, |_this, _inp, _ev: &InputEvent, _w, cx| {
-                cx.notify();
-            }),
-        );
-        subs.push(
-            cx.subscribe_in(&search_input, window, |_this, _inp, _ev: &InputEvent, _w, cx| {
-                cx.notify();
+            cx.subscribe_in(&search_input, window, |_this, _inp, ev: &InputEvent, _w, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
             }),
         );
 
@@ -2396,13 +2393,14 @@ impl CreateGroupModalView {
 
 impl Render for CreateGroupModalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open, lang, theme, friends) = {
+        let (open, lang, theme, friends, friends_loading) = {
             let s = self.store.read(cx);
             (
                 s.create_group_open,
                 s.lang(),
                 s.shell_settings.theme.clone(),
                 s.friends.clone(),
+                s.friends_loading,
             )
         };
 
@@ -2414,46 +2412,59 @@ impl Render for CreateGroupModalView {
         if !self.was_open {
             self.was_open = true;
             self.selected.clear();
-            self.name_input
-                .update(cx, |st, cx| st.set_value("", window, cx));
-            self.search_input
-                .update(cx, |st, cx| st.set_value("", window, cx));
-            if friends.is_empty() {
+            let name_in = self.name_input.clone();
+            let search_in = self.search_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                name_in.update(cx, |st, cx| st.set_value("", window, cx));
+                search_in.update(cx, |st, cx| st.set_value("", window, cx));
+            });
+            if friends.is_empty() && !friends_loading {
                 social_actions::load_contacts_now(self.store.clone(), cx);
             }
         }
 
         if self.last_lang != lang {
             self.last_lang = lang;
-            self.name_input.update(cx, |st, cx| {
-                st.set_placeholder(
-                    t(
-                        lang,
-                        "Nhập tên nhóm (tuỳ chọn)…",
-                        "Enter group name (optional)…",
-                    ),
-                    window,
-                    cx,
-                );
-            });
-            self.search_input.update(cx, |st, cx| {
-                st.set_placeholder(
-                    t(
-                        lang,
-                        "Tìm bạn bè để thêm vào nhóm…",
-                        "Search friends to add…",
-                    ),
-                    window,
-                    cx,
-                );
+            let name_in = self.name_input.clone();
+            let search_in = self.search_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                name_in.update(cx, |st, cx| {
+                    st.set_placeholder(
+                        t(
+                            lang,
+                            "Nhập tên nhóm (tuỳ chọn)…",
+                            "Enter group name (optional)…",
+                        ),
+                        window,
+                        cx,
+                    );
+                });
+                search_in.update(cx, |st, cx| {
+                    st.set_placeholder(
+                        t(
+                            lang,
+                            "Tìm bạn bè để thêm vào nhóm…",
+                            "Search friends to add…",
+                        ),
+                        window,
+                        cx,
+                    );
+                });
             });
         }
 
         let pal = palette(&theme);
-        let q = self.search_input.read(cx).value().trim().to_lowercase();
+        let total_friends = friends.len();
+        let q_raw = self.search_input.read(cx).value().trim().to_string();
+        let q_fold = crate::ui::sidebar::fold_vi_search(&q_raw);
         let rows: Vec<api::FriendItem> = friends
             .into_iter()
-            .filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q))
+            .filter(|f| {
+                q_fold.is_empty()
+                    || crate::ui::sidebar::fold_vi_search(&f.name).contains(&q_fold)
+                    || (!f.zalo_name.is_empty()
+                        && crate::ui::sidebar::fold_vi_search(&f.zalo_name).contains(&q_fold))
+            })
             .collect();
         let count = self.selected.len();
 
@@ -2462,6 +2473,17 @@ impl Render for CreateGroupModalView {
         let st_close_btn = self.store.clone();
 
         let list: AnyElement = if rows.is_empty() {
+            let empty_msg = if total_friends == 0 && friends_loading {
+                t(lang, "Đang tải danh sách bạn bè…", "Loading friends list…")
+            } else if !q_fold.is_empty() {
+                t(
+                    lang,
+                    "Không tìm thấy bạn bè phù hợp",
+                    "No matching friends found",
+                )
+            } else {
+                t(lang, "Chưa có bạn bè trong danh bạ", "No friends in contacts")
+            };
             div()
                 .id("create-group-friend-list")
                 .h(px(280.0))
@@ -2469,11 +2491,7 @@ impl Render for CreateGroupModalView {
                 .text_center()
                 .text_size(px(12.5))
                 .text_color(pal.muted)
-                .child(t(
-                    lang,
-                    "Đang tải danh sách bạn bè…",
-                    "Loading friends list…",
-                ))
+                .child(empty_msg)
                 .into_any_element()
         } else {
             if self.last_list_len != rows.len() {
@@ -2708,8 +2726,10 @@ impl InviteMembersModalView {
             cx.notify();
         }));
         subs.push(
-            cx.subscribe_in(&search_input, window, |_this, _inp, _ev: &InputEvent, _w, cx| {
-                cx.notify();
+            cx.subscribe_in(&search_input, window, |_this, _inp, ev: &InputEvent, _w, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
             }),
         );
 
@@ -2728,7 +2748,7 @@ impl InviteMembersModalView {
 
 impl Render for InviteMembersModalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (open, lang, theme, friends, existing, active_gid) = {
+        let (open, lang, theme, friends, friends_loading, existing, active_gid) = {
             let s = self.store.read(cx);
             let existing: HashSet<String> =
                 s.group_info.members.iter().map(|m| m.uid.clone()).collect();
@@ -2737,6 +2757,7 @@ impl Render for InviteMembersModalView {
                 s.lang(),
                 s.shell_settings.theme.clone(),
                 s.friends.clone(),
+                s.friends_loading,
                 existing,
                 s.active.clone().unwrap_or_default(),
             )
@@ -2750,30 +2771,42 @@ impl Render for InviteMembersModalView {
         if !self.was_open {
             self.was_open = true;
             self.selected.clear();
-            self.search_input
-                .update(cx, |st, cx| st.set_value("", window, cx));
-            if friends.is_empty() {
+            let search_in = self.search_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                search_in.update(cx, |st, cx| st.set_value("", window, cx));
+            });
+            if friends.is_empty() && !friends_loading {
                 social_actions::load_contacts_now(self.store.clone(), cx);
             }
         }
 
         if self.last_lang != lang {
             self.last_lang = lang;
-            self.search_input.update(cx, |st, cx| {
-                st.set_placeholder(
-                    t(lang, "Tìm bạn bè để mời…", "Search friends to invite…"),
-                    window,
-                    cx,
-                );
+            let search_in = self.search_input.clone();
+            cx.defer_in(window, move |_, window, cx| {
+                search_in.update(cx, |st, cx| {
+                    st.set_placeholder(
+                        t(lang, "Tìm bạn bè để mời…", "Search friends to invite…"),
+                        window,
+                        cx,
+                    );
+                });
             });
         }
 
         let pal = palette(&theme);
-        let q = self.search_input.read(cx).value().trim().to_lowercase();
+        let total_friends = friends.len();
+        let q_raw = self.search_input.read(cx).value().trim().to_string();
+        let q_fold = crate::ui::sidebar::fold_vi_search(&q_raw);
         let rows: Vec<api::FriendItem> = friends
             .into_iter()
             .filter(|f| !existing.contains(&f.uid))
-            .filter(|f| q.is_empty() || f.name.to_lowercase().contains(&q))
+            .filter(|f| {
+                q_fold.is_empty()
+                    || crate::ui::sidebar::fold_vi_search(&f.name).contains(&q_fold)
+                    || (!f.zalo_name.is_empty()
+                        && crate::ui::sidebar::fold_vi_search(&f.zalo_name).contains(&q_fold))
+            })
             .collect();
         let count = self.selected.len();
 
@@ -2782,6 +2815,21 @@ impl Render for InviteMembersModalView {
         let st_close_btn = self.store.clone();
 
         let list: AnyElement = if rows.is_empty() {
+            let empty_msg = if total_friends == 0 && friends_loading {
+                t(lang, "Đang tải danh sách bạn bè…", "Loading friends list…")
+            } else if !q_fold.is_empty() {
+                t(
+                    lang,
+                    "Không tìm thấy bạn bè phù hợp",
+                    "No matching friends found",
+                )
+            } else {
+                t(
+                    lang,
+                    "Không còn bạn bè nào ngoài nhóm",
+                    "No other friends outside this group",
+                )
+            };
             div()
                 .id("invite-members-friend-list")
                 .h(px(300.0))
@@ -2789,11 +2837,7 @@ impl Render for InviteMembersModalView {
                 .text_center()
                 .text_size(px(12.5))
                 .text_color(pal.muted)
-                .child(t(
-                    lang,
-                    "Không còn bạn bè nào ngoài nhóm",
-                    "No other friends outside this group",
-                ))
+                .child(empty_msg)
                 .into_any_element()
         } else {
             if self.last_list_len != rows.len() {

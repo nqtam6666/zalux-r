@@ -2207,6 +2207,7 @@ pub fn queue_pending_files(store: Entity<AppStore>, paths: Vec<String>, cx: &mut
     }
     store.update(cx, |s, cx| {
         let mut added = 0usize;
+        let mut skipped_dirs = 0usize;
         for path in paths {
             if s.pending_attachments.len() >= 10 {
                 let msg = i18n::t(
@@ -2221,6 +2222,10 @@ pub fn queue_pending_files(store: Entity<AppStore>, paths: Vec<String>, cx: &mut
                 continue;
             }
             let p = Path::new(&path);
+            if p.is_dir() {
+                skipped_dirs += 1;
+                continue;
+            }
             let name = p
                 .file_name()
                 .and_then(|n| n.to_str())
@@ -2240,6 +2245,13 @@ pub fn queue_pending_files(store: Entity<AppStore>, paths: Vec<String>, cx: &mut
             s.sync_active_draft(now_ms());
             cx.emit(AppEvent::FocusComposer);
             cx.notify();
+        } else if skipped_dirs > 0 {
+            let msg = i18n::t(
+                s.lang(),
+                "Không hỗ trợ kéo-thả thư mục, vui lòng chọn tệp hoặc nén thành .zip",
+                "Folders cannot be dropped directly — please select files or zip the folder",
+            );
+            s.show_toast(msg, true, cx);
         }
     });
 }
