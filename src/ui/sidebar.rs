@@ -4870,20 +4870,7 @@ fn render_thread_row(
     let has_unread = thread.unread > 0 && !active;
 
     let avatar_el = render_thread_avatar(store, thread, is_online, pal, cx);
-    let st_profile = store.clone();
-    let tid_av = tid.clone();
-    let avatar_btn = div()
-        .id(ElementId::Name(SharedString::from(format!(
-            "{id_prefix}-av-{tid}"
-        ))))
-        .flex_shrink_0()
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| {
-            cx.stop_propagation();
-            social_actions::open_thread_profile(st_profile.clone(), tid_av.clone(), cx);
-        })
-        .child(avatar_el);
+    let avatar_btn = div().flex_shrink_0().child(avatar_el);
 
     // Hàng 1: Tên (13.5px) + OA/Ghim + Thời gian (10.5px faint) khớp 1:1 `.tname`/`.ttime` trên `main`
     let name_color = if (active || has_unread) && pal.is_dark {
