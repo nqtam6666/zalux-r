@@ -4936,6 +4936,46 @@ pub fn save_notif_read_state(seen_ts: i64, read_ids: &std::collections::HashSet<
     });
 }
 
+/// Đọc danh sách hội thoại "Tìm gần đây" bền vững của tài khoản hiện tại từ SQLite `settings`.
+pub fn load_recent_searches() -> Vec<String> {
+    let mut out = Vec::new();
+    let Some(raw) = core().db.setting("recent_searches") else {
+        return out;
+    };
+    if let Ok(list) = serde_json::from_str::<Vec<String>>(&raw) {
+        for id in list {
+            let clean = id.trim();
+            if !clean.is_empty() && !out.iter().any(|x| x == clean) {
+                out.push(clean.to_string());
+                if out.len() >= 10 {
+                    break;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Lưu bền vững danh sách "Tìm gần đây" (tối đa 10 mục) vào SQLite `settings` trên luồng nền.
+pub fn save_recent_searches(ids: &[String]) {
+    let trimmed: Vec<String> = ids
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .take(10)
+        .collect();
+    let Ok(json) = serde_json::to_string(&trimmed) else {
+        return;
+    };
+    let expected_gen = current_session_gen();
+    crate::app::tokio_rt().spawn_blocking(move || {
+        if current_session_gen() != expected_gen {
+            return;
+        }
+        core().db.set_setting("recent_searches", &json);
+    });
+}
+
 pub async fn load_notifications(
     my_name: &str,
     threads: &[Thread],

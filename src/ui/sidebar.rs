@@ -456,12 +456,27 @@ fn format_tab_unread(n: i64) -> String {
 }
 
 fn push_recent_search(store: &mut AppStore, tid: String) {
+    let tid = tid.trim().to_string();
     if tid.is_empty() {
         return;
     }
     store.recent_searches.retain(|x| x != &tid);
     store.recent_searches.insert(0, tid);
     store.recent_searches.truncate(10);
+    store.recent_searches_loaded = true;
+    api::save_recent_searches(&store.recent_searches);
+}
+
+fn remove_recent_search(store: &mut AppStore, tid: &str) {
+    store.recent_searches.retain(|x| x != tid);
+    store.recent_searches_loaded = true;
+    api::save_recent_searches(&store.recent_searches);
+}
+
+fn clear_recent_searches(store: &mut AppStore) {
+    store.recent_searches.clear();
+    store.recent_searches_loaded = true;
+    api::save_recent_searches(&store.recent_searches);
 }
 
 /// Chỉ trả đúng các hội thoại người dùng thực sự đã tìm kiếm (`recent_ids`), không tự điền
@@ -582,13 +597,44 @@ impl SidebarView {
     ) {
         match event {
             InputEvent::Focus => {
-                let need_contacts = self.store.update(cx, |s, cx| {
+                let (need_contacts, need_recents, sess_gen) = self.store.update(cx, |s, cx| {
                     s.search_open = true;
+                    let need_r = !s.recent_searches_loaded && s.logged_in;
+                    if need_r {
+                        s.recent_searches_loaded = true;
+                    }
                     cx.notify();
-                    s.friends.is_empty()
+                    (s.friends.is_empty(), need_r, s.session_gen)
                 });
                 if need_contacts {
                     social_actions::load_contacts_now(self.store.clone(), cx);
+                }
+                if need_recents {
+                    let store_c = self.store.clone();
+                    cx.spawn(async move |_this, cx: &mut AsyncApp| {
+                        let loaded = spawn_bg(async move {
+                            tokio::task::spawn_blocking(api::load_recent_searches)
+                                .await
+                                .unwrap_or_default()
+                        })
+                        .await
+                        .unwrap_or_default();
+                        if !loaded.is_empty() {
+                            store_c.update(cx, |s, cx| {
+                                if !s.logged_in || s.session_gen != sess_gen {
+                                    return;
+                                }
+                                for id in loaded {
+                                    if !s.recent_searches.iter().any(|x| x == &id) {
+                                        s.recent_searches.push(id);
+                                    }
+                                }
+                                s.recent_searches.truncate(10);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .detach();
                 }
             }
             InputEvent::Change => {
@@ -1975,13 +2021,36 @@ impl SidebarView {
             // (ẩn hoàn toàn hội thoại ẩn chưa mở khoá, không tự chèn hội thoại vừa có tin mới).
             let recents = resolve_recent_search_threads(&recent_ids, all);
 
-            scroll = scroll.child(
-                div()
-                    .px(px(12.0))
-                    .pt(px(10.0))
-                    .pb(px(4.0))
-                    .child(section_title(t(lang, "Tìm gần đây", "Recent"), pal)),
-            );
+            let mut hdr = div()
+                .px(px(12.0))
+                .pt(px(10.0))
+                .pb(px(4.0))
+                .flex()
+                .items_center()
+                .justify_between()
+                .child(section_title(t(lang, "Tìm gần đây", "Recent"), pal));
+            if !recents.is_empty() {
+                hdr = hdr.child(
+                    div()
+                        .id("sr-recent-clear-all")
+                        .px(px(6.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .text_size(px(11.5))
+                        .text_color(pal.muted)
+                        .cursor_pointer()
+                        .hover(move |s| s.bg(pal.surface2).text_color(pal.text))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.store.update(cx, |s, cx| {
+                                clear_recent_searches(s);
+                                cx.notify();
+                            });
+                        }))
+                        .child(t(lang, "Xoá tất cả", "Clear all")),
+                );
+            }
+            scroll = scroll.child(hdr);
 
             if recents.is_empty() {
                 scroll = scroll.child(centered_note(
@@ -2025,6 +2094,7 @@ impl SidebarView {
                         );
                     }
 
+                    let tid_rm = th.id.clone();
                     scroll = scroll.child(
                         div()
                             .id(ElementId::Name(SharedString::from(format!(
@@ -2058,6 +2128,33 @@ impl SidebarView {
                                     .text_color(pal.text)
                                     .truncate()
                                     .child(th.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .id(ElementId::Name(SharedString::from(format!(
+                                        "sr-recent-rm-{}",
+                                        th.id
+                                    ))))
+                                    .size(px(22.0))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(pal.surface3))
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation()
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        let id_del = tid_rm.clone();
+                                        this.store.update(cx, |s, cx| {
+                                            remove_recent_search(s, &id_del);
+                                            cx.notify();
+                                        });
+                                    }))
+                                    .child(icon(IconKind::Close, 11.5, pal.muted)),
                             ),
                     );
                 }
