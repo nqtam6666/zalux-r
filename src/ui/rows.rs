@@ -157,17 +157,37 @@ pub fn detect_group_system_kind_with_rich(
     let combined = lines.join(" | ");
     let low = combined.to_lowercase();
     let raw_low = m.raw.to_lowercase();
-    let is_web_or_sys_kind = matches!(
-        m.kind.as_str(),
-        "system"
-            | "group.event"
-            | "chat.webcontent"
-            | "chat.webcontent.v2"
-            | "chat.list.action"
-            | "chat.ecard"
-            | "webchat"
-    ) || m.kind.starts_with("action.")
-        || m.kind.starts_with("group.");
+    let is_web_or_sys_kind = rich.is_some()
+        || matches!(
+            m.kind.as_str(),
+            "system"
+                | "group.event"
+                | "chat.webcontent"
+                | "chat.webcontent.v2"
+                | "chat.list.action"
+                | "chat.list"
+                | "msginfo.actionlist"
+                | "chat.ecard"
+                | "chat.recommended"
+                | "chat.info"
+                | "group.info"
+                | "webchat"
+                | "12"
+                | "14"
+                | "15"
+                | "16"
+                | "17"
+                | "24"
+                | "28"
+                | "38"
+                | "51"
+                | "52"
+                | "53"
+                | "61"
+        )
+        || m.kind.starts_with("action.")
+        || m.kind.starts_with("group.")
+        || m.kind.starts_with("chat.list.");
 
     if !is_web_or_sys_kind {
         return None;
@@ -231,7 +251,7 @@ pub fn detect_group_system_kind_with_rich(
             })
             .cloned()
             .collect();
-        let label = if !matching_lines.is_empty() {
+        let mut label = if !matching_lines.is_empty() {
             pick_single_lang_notice(&matching_lines, lang)
         } else {
             crate::i18n::t(
@@ -241,13 +261,33 @@ pub fn detect_group_system_kind_with_rich(
             )
             .to_string()
         };
+        let lbl_low = label.trim().to_lowercase();
+        if lbl_low.starts_with("đã đổi ảnh đại diện nhóm") {
+            if m.mine {
+                label = format!("Bạn {}", label.trim());
+            } else if !m.sender.trim().is_empty() {
+                label = format!("{} {}", m.sender.trim(), label.trim());
+            }
+        }
         return Some(GroupSystemKind::AvatarChanged { avatar_url, label });
     }
 
-    // 3. Các thông báo sự kiện nhóm khác (thêm/xóa thành viên, rời nhóm, đổi tên/mô tả/cài đặt nhóm)
+    // 3. Các thông báo sự kiện nhóm khác (thêm/xóa thành viên, rời nhóm, đổi tên/mô tả/hình nền/cài đặt nhóm)
+    let is_exact_sys_sentence = matches!(
+        low.trim(),
+        "hình nền đã được thay đổi"
+            | "hình nền đã được thay đổi."
+            | "mô tả nhóm được cập nhật"
+            | "mô tả nhóm được cập nhật."
+            | "mô tả nhóm đã được cập nhật"
+            | "mô tả nhóm đã được cập nhật."
+            | "wallpaper has been changed"
+            | "group description updated"
+    );
     let is_group_event_text = m.kind == "group.event"
         || m.kind.starts_with("action.group.")
         || raw_low.contains("msginfo.actionlist")
+        || is_exact_sys_sentence
         || low.contains("thêm vào nhóm")
         || low.contains("added to the group")
         || (low.contains("added ") && low.contains("to the group"))
@@ -263,7 +303,11 @@ pub fn detect_group_system_kind_with_rich(
         || low.contains("changed the group name")
         || low.contains("renamed the group")
         || low.contains("cập nhật mô tả nhóm")
+        || low.contains("mô tả nhóm được cập nhật")
+        || low.contains("mô tả nhóm đã được cập nhật")
         || low.contains("updated the group description")
+        || low.contains("hình nền đã được thay đổi")
+        || low.contains("đã đổi hình nền")
         || low.contains("làm phó nhóm")
         || low.contains("gỡ quyền phó nhóm")
         || low.contains("trưởng nhóm mới")
@@ -280,9 +324,12 @@ pub fn detect_group_system_kind_with_rich(
         {
             return None;
         }
-        let is_system_origin = m.kind != "webchat"
+        let is_system_origin = rich.is_some()
+            || is_exact_sys_sentence
+            || m.kind != "webchat"
             || raw_low.contains("msginfo.actionlist")
-            || raw_low.contains("\"action\":");
+            || raw_low.contains("\"action\":")
+            || m.raw.trim_start().starts_with('{');
         if is_system_origin {
             let filtered: Vec<String> = lines
                 .into_iter()
@@ -1053,6 +1100,26 @@ mod tests {
                 label: "Bạn đã đổi ảnh đại diện nhóm".into(),
             })
         );
+
+        // Tin đổi tên nhóm dạng `chat.recommended` / mô tả / hình nền phải căn giữa chuẩn system pill
+        let mut rename_msg = msg(1_700_000_002_500, true, "", "Bạn đổi tên nhóm từ Test 2 thành Gớm");
+        rename_msg.kind = "chat.recommended".into();
+        rename_msg.rich = Some(zalo_app::rich::RichMessage {
+            title: "Bạn đổi tên nhóm từ Test 2 thành Gớm".into(),
+            source: zalo_app::rich::RichSource::ZinstantLocal,
+            ..Default::default()
+        });
+        assert!(is_system(&rename_msg));
+        let mut desc_msg = msg(1_700_000_002_600, true, "", "Mô tả nhóm được cập nhật");
+        desc_msg.kind = "chat.recommended".into();
+        desc_msg.rich = Some(zalo_app::rich::RichMessage {
+            title: "Mô tả nhóm được cập nhật".into(),
+            source: zalo_app::rich::RichSource::ZinstantLocal,
+            ..Default::default()
+        });
+        assert!(is_system(&desc_msg));
+        let wall_msg = msg(1_700_000_002_700, true, "", "Hình nền đã được thay đổi");
+        assert!(is_system(&wall_msg));
 
         // Tin nhắn thường của người dùng gõ chữ "đổi tên nhóm" KHÔNG được biến thành system pill!
         let normal_user_msg = msg(1_700_000_003_000, true, "", "Anh đổi tên nhóm giúp em nhé");

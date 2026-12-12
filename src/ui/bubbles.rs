@@ -1617,7 +1617,7 @@ pub fn render_message_row(
                     crate::ui::rows::GroupSystemKind::Notice(clean_text) => {
                         let mut cleaned = msg.clone();
                         cleaned.text = clean_text;
-                        render_system_note(store, &cleaned, chat_w, pal, lang)
+                        render_system_note(store, &cleaned, chat_w, pal, lang, cx)
                     }
                 };
             }
@@ -1631,7 +1631,7 @@ pub fn render_message_row(
             }
 
             if *is_sys {
-                return render_system_note(store, &msg, chat_w, pal, lang);
+                return render_system_note(store, &msg, chat_w, pal, lang, cx);
             }
 
             // Thẻ chào mừng Greeting Ecard: căn giữa cả dòng không bọc bong bóng thường.
@@ -1690,7 +1690,7 @@ pub fn render_message_row(
 
             // Thẻ sự kiện / kết bạn (`chat.ecard` không có greeting card) — căn giữa như badge hệ thống.
             if !is_recalled && msg.kind == "chat.ecard" && msg.rich.as_ref().is_none_or(|r| !r.renderable()) {
-                return render_system_note(store, &msg, chat_w, pal, lang);
+                return render_system_note(store, &msg, chat_w, pal, lang, cx);
             }
 
             let is_poll = false;
@@ -5940,12 +5940,39 @@ fn render_group_avatar_changed_card(
         .into_any_element()
 }
 
+fn lookup_member_by_display_name(
+    store: &Entity<AppStore>,
+    name: &str,
+    cx: &App,
+) -> Option<(String, String)> {
+    let target = crate::ui::sidebar::fold_vi_search(name.trim());
+    if target.is_empty() {
+        return None;
+    }
+    let s = store.read(cx);
+    for m in &s.group_info.members {
+        if crate::ui::sidebar::fold_vi_search(&m.name) == target {
+            return Some((m.uid.clone(), m.avatar.clone()));
+        }
+    }
+    for f in &s.friends {
+        if crate::ui::sidebar::fold_vi_search(&f.name) == target
+            || (!f.zalo_name.is_empty()
+                && crate::ui::sidebar::fold_vi_search(&f.zalo_name) == target)
+        {
+            return Some((f.uid.clone(), f.avatar.clone()));
+        }
+    }
+    None
+}
+
 fn render_system_note(
     store: &Entity<AppStore>,
     msg: &api::Message,
     chat_w: f32,
     pal: Palette,
     lang: Lang,
+    cx: &mut App,
 ) -> AnyElement {
     let text = if msg.text.trim().is_empty() {
         t(lang, "[Tin nhắn hệ thống]", "[System message]").to_string()
@@ -5954,6 +5981,7 @@ fn render_system_note(
     };
     let hls = system_highlights(&msg.raw);
     let mut segments: Vec<(String, Option<(String, u8, String)>)> = Vec::new();
+    let mut pill_avatars: Vec<(String, String)> = Vec::new();
     let mut rest = text;
     for (name, ty, uid) in &hls {
         if name.is_empty() {
@@ -5962,6 +5990,11 @@ fn render_system_note(
         if let Some(pos) = rest.find(name.as_str()) {
             if pos > 0 {
                 segments.push((rest[..pos].to_string(), None));
+            }
+            if *ty == 0 && pill_avatars.len() < 3 {
+                if let Some((_, av)) = lookup_member_by_display_name(store, name, cx) {
+                    pill_avatars.push((name.clone(), av));
+                }
             }
             segments.push((name.clone(), Some((name.clone(), *ty, uid.clone()))));
             rest = rest[pos + name.len()..].to_string();
@@ -5982,33 +6015,123 @@ fn render_system_note(
     let is_task_notice =
         low_text.contains("nhắc việc") || low_text.contains("giao việc") || low_text.contains("công việc");
 
-    // Nếu payload không có `highLightsV2` (vd tin ghim dạng `{"title": "Nam Phan đã ghim tin nhắn ..."}`),
-    // tách nhẹ tên người thao tác + đoạn trích dẫn để tô đậm rõ ràng.
-    if hls.is_empty() && (is_pin || is_unpin) {
+    // Nếu payload không có `highLightsV2`, tự tách & tô đậm chuẩn Zalo cho tin ghim và các thông báo nhóm
+    // (thêm/xóa thành viên, rời nhóm, đổi tên nhóm, bổ nhiệm phó nhóm…) kèm avatar mini của thành viên.
+    if hls.is_empty() {
         let raw_t = msg.text.trim();
-        for sep in [
-            " đã bỏ ghim tin nhắn ",
-            " đã ghim tin nhắn ",
-            " unpinned a message ",
-            " pinned a message ",
-        ] {
-            if let Some(p) = raw_t.find(sep) {
-                let actor = raw_t[..p].trim();
-                let snippet = raw_t[p + sep.len()..].trim();
-                if !actor.is_empty() {
-                    segments.clear();
-                    segments.push((actor.to_string(), Some((actor.to_string(), 2, String::new()))));
-                    segments.push((sep.to_string(), None));
-                    if !snippet.is_empty() {
-                        segments.push((
-                            snippet.to_string(),
-                            Some((snippet.to_string(), 1, String::new())),
-                        ));
+        let mut parsed_group = false;
+        if is_pin || is_unpin {
+            for sep in [
+                " đã bỏ ghim tin nhắn ",
+                " đã ghim tin nhắn ",
+                " unpinned a message ",
+                " pinned a message ",
+            ] {
+                if let Some(p) = raw_t.find(sep) {
+                    let actor = raw_t[..p].trim();
+                    let snippet = raw_t[p + sep.len()..].trim();
+                    if !actor.is_empty() {
+                        segments.clear();
+                        segments.push((actor.to_string(), Some((actor.to_string(), 2, String::new()))));
+                        segments.push((sep.to_string(), None));
+                        if !snippet.is_empty() {
+                            segments.push((
+                                snippet.to_string(),
+                                Some((snippet.to_string(), 1, String::new())),
+                            ));
+                        }
+                        parsed_group = true;
+                        break;
                     }
-                    break;
                 }
             }
         }
+        // 1) `<Tên1, Tên2> được bạn thêm vào nhóm.` / `được bạn xóa khỏi nhóm.` / `đã rời khỏi nhóm.` / `đã tham gia nhóm.`
+        if !parsed_group {
+            for sep in [
+                " được bạn thêm vào nhóm",
+                " được bạn xóa khỏi nhóm",
+                " được bạn xoá khỏi nhóm",
+                " được thêm vào nhóm",
+                " đã rời khỏi nhóm",
+                " đã tham gia nhóm",
+                " đã bị ",
+                " được ",
+            ] {
+                if let Some(p) = raw_t.find(sep) {
+                    let prefix = raw_t[..p].trim();
+                    let suffix = &raw_t[p..];
+                    if !prefix.is_empty()
+                        && (suffix.contains("vào nhóm")
+                            || suffix.contains("khỏi nhóm")
+                            || suffix.contains("tham gia nhóm"))
+                    {
+                        segments.clear();
+                        let names: Vec<&str> = prefix.split(", ").collect();
+                        for (ni, nm_raw) in names.iter().enumerate() {
+                            let nm = nm_raw.trim();
+                            if ni > 0 {
+                                segments.push((", ".to_string(), None));
+                            }
+                            if !nm.is_empty() {
+                                let (uid, av) = lookup_member_by_display_name(store, nm, cx)
+                                    .unwrap_or_default();
+                                if pill_avatars.len() < 3 {
+                                    pill_avatars.push((nm.to_string(), av));
+                                }
+                                segments.push((nm.to_string(), Some((nm.to_string(), 0, uid))));
+                            }
+                        }
+                        segments.push((suffix.to_string(), None));
+                        parsed_group = true;
+                        break;
+                    }
+                }
+            }
+        }
+        // 2) `<Actor> đổi tên nhóm từ <Old> thành <New>` hoặc `<Actor> đã đổi tên nhóm thành "<New>"`
+        if !parsed_group {
+            if let Some(p_from) = raw_t.find(" đổi tên nhóm từ ") {
+                let actor = raw_t[..p_from].trim();
+                let after = &raw_t[p_from + " đổi tên nhóm từ ".len()..];
+                if let Some(p_to) = after.rfind(" thành ") {
+                    let old_n = after[..p_to].trim();
+                    let new_n = after[p_to + " thành ".len()..].trim().trim_end_matches('.');
+                    segments.clear();
+                    if !actor.is_empty() {
+                        let uid = lookup_member_by_display_name(store, actor, cx)
+                            .map(|(u, _)| u)
+                            .unwrap_or_default();
+                        segments.push((actor.to_string(), Some((actor.to_string(), 0, uid))));
+                    }
+                    segments.push((" đổi tên nhóm từ ".to_string(), None));
+                    if !old_n.is_empty() {
+                        segments.push((old_n.to_string(), Some((old_n.to_string(), 2, String::new()))));
+                    }
+                    segments.push((" thành ".to_string(), None));
+                    if !new_n.is_empty() {
+                        segments.push((new_n.to_string(), Some((new_n.to_string(), 2, String::new()))));
+                    }
+                    parsed_group = true;
+                }
+            } else if let Some(p_to) = raw_t.find(" đã đổi tên nhóm thành ") {
+                let actor = raw_t[..p_to].trim();
+                let new_n = raw_t[p_to + " đã đổi tên nhóm thành ".len()..]
+                    .trim()
+                    .trim_end_matches('.')
+                    .trim_matches('"');
+                segments.clear();
+                if !actor.is_empty() {
+                    segments.push((actor.to_string(), Some((actor.to_string(), 2, String::new()))));
+                }
+                segments.push((" đã đổi tên nhóm thành ".to_string(), None));
+                if !new_n.is_empty() {
+                    segments.push((new_n.to_string(), Some((new_n.to_string(), 2, String::new()))));
+                }
+                parsed_group = true;
+            }
+        }
+        let _ = parsed_group;
     }
 
     let ref_name = if !is_rem_deleted {
@@ -6049,18 +6172,34 @@ fn render_system_note(
         .flex_wrap()
         .items_center()
         .justify_center()
-        .gap(px(4.0))
         .text_size(px(12.0))
         .text_color(pal.muted);
 
-    if is_unpin {
-        pill = pill.child(icon(IconKind::PinOff, 13.0, hex(0xf97316)));
+    if !pill_avatars.is_empty() {
+        let mut av_strip = div().flex().items_center().mr(px(6.0));
+        for (ai, (aname, aurl)) in pill_avatars.iter().enumerate() {
+            av_strip = av_strip.child(
+                div()
+                    .when(ai > 0, |el| el.ml(px(-5.0)))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(if pal.is_dark { hex(0x161d2b) } else { hex(0xffffff) })
+                    .child(render_avatar(store, aurl, aname, 18.0, false, pal, cx)),
+            );
+        }
+        pill = pill.child(av_strip);
+    } else if is_unpin {
+        pill = pill.child(div().mr(px(5.0)).flex().items_center().child(icon(IconKind::PinOff, 13.0, hex(0xf97316))));
     } else if is_pin {
-        pill = pill.child(icon(IconKind::Pin, 13.0, hex(0xf97316)));
+        pill = pill.child(div().mr(px(5.0)).flex().items_center().child(icon(IconKind::Pin, 13.0, hex(0xf97316))));
     } else if is_rem_notice {
-        pill = pill.child(icon(IconKind::Clock, 13.0, pal.accent_fg));
+        pill = pill.child(div().mr(px(5.0)).flex().items_center().child(icon(IconKind::Clock, 13.0, pal.accent_fg)));
     } else if is_task_notice {
-        pill = pill.child(icon(IconKind::Check, 13.0, pal.green));
+        pill = pill.child(div().mr(px(5.0)).flex().items_center().child(icon(IconKind::Check, 13.0, pal.green)));
+    } else if low_text.contains("đổi tên nhóm") || low_text.contains("mô tả nhóm") {
+        pill = pill.child(div().mr(px(5.0)).flex().items_center().child(icon(IconKind::Edit, 12.5, pal.muted)));
+    } else if low_text.contains("hình nền") {
+        pill = pill.child(div().mr(px(5.0)).flex().items_center().child(icon(IconKind::Image, 12.5, pal.muted)));
     }
 
     for (si, (seg, hl)) in segments.into_iter().enumerate() {
@@ -6092,7 +6231,7 @@ fn render_system_note(
                 pill = pill.child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(pal.text2)
+                        .text_color(pal.text)
                         .child(name),
                 );
             }
