@@ -1,3 +1,2 @@
-// Windows executable icon & asInvoker UAC manifest (prevents UIPI blocking Unikey/EVKey IMEs)
+// Windows executable icon (asInvoker + PerMonitorV2 manifest is already embedded by gpui-pre)
 1 ICON "../../assets/zalux.ico"
-1 24 "zalux-r.manifest"
