@@ -280,6 +280,15 @@ jobs:
             install_name_tool -change "$OPUS_DYLIB" "@executable_path/../Frameworks/$OPUS_NAME" "$BIN"
           fi
 
+          # Bundle static ffmpeg + ffprobe inside Zalux.app/Contents/MacOS/bin/ for video playback & calls (#35, #37)
+          mkdir -p dist/Zalux.app/Contents/MacOS/bin
+          for tool in ffmpeg ffprobe; do
+            curl -fsSL --retry 3 "https://ffmpeg.martin-riedl.de/redirect/latest/macos/arm64/release/${tool}.zip" -o "$RUNNER_TEMP/${tool}-macos-arm64.zip"
+            unzip -o "$RUNNER_TEMP/${tool}-macos-arm64.zip" "$tool" -d dist/Zalux.app/Contents/MacOS/bin
+            chmod 755 "dist/Zalux.app/Contents/MacOS/bin/$tool"
+            "dist/Zalux.app/Contents/MacOS/bin/$tool" -version | head -n 1
+          done
+
           cat > dist/Zalux.app/Contents/Info.plist <<EOF
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -375,6 +384,15 @@ jobs:
             install_name_tool -id "@executable_path/../Frameworks/$OPUS_NAME" "dist/Zalux.app/Contents/Frameworks/$OPUS_NAME"
             install_name_tool -change "$OPUS_DYLIB" "@executable_path/../Frameworks/$OPUS_NAME" "$BIN"
           fi
+
+          # Bundle static ffmpeg + ffprobe inside Zalux.app/Contents/MacOS/bin/ for video playback & calls (#35, #37)
+          mkdir -p dist/Zalux.app/Contents/MacOS/bin
+          for tool in ffmpeg ffprobe; do
+            curl -fsSL --retry 3 "https://ffmpeg.martin-riedl.de/redirect/latest/macos/amd64/release/${tool}.zip" -o "$RUNNER_TEMP/${tool}-macos-x64.zip"
+            unzip -o "$RUNNER_TEMP/${tool}-macos-x64.zip" "$tool" -d dist/Zalux.app/Contents/MacOS/bin
+            chmod 755 "dist/Zalux.app/Contents/MacOS/bin/$tool"
+            "dist/Zalux.app/Contents/MacOS/bin/$tool" -version | head -n 1
+          done
 
           cat > dist/Zalux.app/Contents/Info.plist <<EOF
           <?xml version="1.0" encoding="UTF-8"?>

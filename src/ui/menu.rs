@@ -316,10 +316,26 @@ fn media_file_name(a: &api::Attachment, label: &str, url: &str) -> String {
         .rsplit('/')
         .next()
         .unwrap_or("");
-    if !seg.is_empty() && seg.contains('.') {
+    if !seg.is_empty()
+        && seg.rsplit_once('.').is_some_and(|(b, e)| {
+            !b.is_empty() && e.len() <= 8 && e.chars().all(|c| c.is_ascii_alphanumeric())
+        })
+    {
         return seg.to_string();
     }
-    format!("{label}-zalo")
+    match a.kind.as_str() {
+        "video" => "video-zalo.mp4".to_string(),
+        "image" => "photo-zalo.jpg".to_string(),
+        "voice" => "voice-zalo.m4a".to_string(),
+        "sticker" => "sticker-zalo.webp".to_string(),
+        _ => match label {
+            "video" => "video-zalo.mp4".to_string(),
+            "ảnh" => "photo-zalo.jpg".to_string(),
+            "giọng nói" => "voice-zalo.m4a".to_string(),
+            "sticker" => "sticker-zalo.webp".to_string(),
+            _ => format!("{label}-zalo"),
+        },
+    }
 }
 
 // ---------------------------------------------------------------------------

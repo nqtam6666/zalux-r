@@ -774,6 +774,15 @@ impl AppCore {
         if !resp.status().is_success() {
             return Err(format!("tải media: HTTP {}", resp.status()));
         }
+        let ct = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if let Err(reason) = validate_media_content_type(dest_path, &ct) {
+            return Err(reason);
+        }
 
         let tmp = parent.join(format!(".{}.part", nonce()));
         let file = tokio::fs::File::create(&tmp)
@@ -781,6 +790,7 @@ impl AppCore {
             .map_err(|e| e.to_string())?;
         let mut writer = tokio::io::BufWriter::with_capacity(64 * 1024, file);
         let mut total: u64 = 0;
+        let mut head_buf: Vec<u8> = Vec::with_capacity(32);
 
         loop {
             let next_chunk = tokio::time::timeout(Duration::from_secs(60), resp.chunk())
@@ -788,6 +798,11 @@ impl AppCore {
                 .map_err(|_| "quá thời gian chờ dữ liệu tải xuống".to_string())?;
             match next_chunk {
                 Ok(Some(chunk)) => {
+                    if head_buf.len() < 32 {
+                        let need = 32 - head_buf.len();
+                        let take = need.min(chunk.len());
+                        head_buf.extend_from_slice(&chunk[..take]);
+                    }
                     if let Err(e) = writer.write_all(&chunk).await {
                         let _ = tokio::fs::remove_file(&tmp).await;
                         return Err(e.to_string());
@@ -806,6 +821,10 @@ impl AppCore {
             return Err(e.to_string());
         }
         drop(writer);
+        if let Err(reason) = validate_downloaded_media_header(dest_path, &head_buf, total) {
+            let _ = tokio::fs::remove_file(&tmp).await;
+            return Err(reason);
+        }
         if let Err(e) = tokio::fs::rename(&tmp, dest_path).await {
             let _ = tokio::fs::remove_file(&tmp).await;
             return Err(e.to_string());
@@ -3955,6 +3974,94 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn media_download_validators_reject_html_json_and_truncated_videos() {
+        let mp4 = Path::new("/tmp/clip.mp4");
+        assert!(validate_media_content_type(mp4, "video/mp4").is_ok());
+        assert!(validate_media_content_type(mp4, "application/octet-stream").is_ok());
+        assert!(validate_media_content_type(mp4, "text/html; charset=utf-8").is_err());
+        assert!(validate_media_content_type(mp4, "application/json").is_err());
+        assert!(validate_downloaded_media_header(mp4, b"<html>403</html>", 16).is_err());
+        assert!(validate_downloaded_media_header(mp4, b"{\"error\":-1}", 120).is_err());
+        assert!(validate_downloaded_media_header(mp4, b"\x00\x00\x00\x18ftypisom", 2048).is_ok());
+        // Tệp văn bản/JSON thông thường vẫn được tải hợp lệ
+        let json_doc = Path::new("/tmp/config.json");
+        assert!(validate_media_content_type(json_doc, "application/json").is_ok());
+        assert!(validate_downloaded_media_header(json_doc, b"{\"ok\":true}", 11).is_ok());
+    }
+}
+
+fn is_strict_media_ext(ext: &str) -> bool {
+    matches!(
+        ext,
+        "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi" | "jpg" | "jpeg" | "png" | "webp" | "gif"
+            | "m4a" | "mp3" | "aac" | "ogg"
+    )
+}
+
+fn is_video_ext(ext: &str) -> bool {
+    matches!(ext, "mp4" | "mov" | "m4v" | "webm" | "mkv" | "avi")
+}
+
+/// Kiểm tra header `Content-Type` khi tải media để tránh lưu trang lỗi HTML/JSON (HTTP 200) thành tệp `.mp4`/ảnh hỏng (#37).
+fn validate_media_content_type(dest_path: &Path, content_type: &str) -> Result<(), String> {
+    let ext = dest_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !is_strict_media_ext(&ext) {
+        return Ok(());
+    }
+    let ct = content_type.trim();
+    if ct.starts_with("text/html")
+        || ct.starts_with("application/json")
+        || ct.starts_with("application/xml")
+        || ct.starts_with("text/xml")
+    {
+        return Err(format!(
+            "CDN trả về nội dung lỗi ({ct}) thay vì tệp media — liên kết có thể đã hết hạn"
+        ));
+    }
+    Ok(())
+}
+
+/// Kiểm tra các byte đầu tiên sau khi tải tệp media để không ghi đè cache/file đích bằng payload HTML/JSON hoặc video rỗng (#37).
+fn validate_downloaded_media_header(
+    dest_path: &Path,
+    head: &[u8],
+    total_bytes: u64,
+) -> Result<(), String> {
+    let ext = dest_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if !is_strict_media_ext(&ext) {
+        return Ok(());
+    }
+    if total_bytes == 0 {
+        return Err("tệp media tải về bị rỗng (0 byte)".into());
+    }
+    let trimmed = head
+        .iter()
+        .copied()
+        .skip_while(|b| b.is_ascii_whitespace())
+        .take(16)
+        .collect::<Vec<u8>>();
+    let lower = String::from_utf8_lossy(&trimmed).to_ascii_lowercase();
+    if lower.starts_with("<!doctype")
+        || lower.starts_with("<html")
+        || lower.starts_with("<?xml")
+        || lower.starts_with("{\"")
+    {
+        return Err("tệp tải về là phản hồi lỗi từ CDN thay vì dữ liệu media hợp lệ".into());
+    }
+    if is_video_ext(&ext) && total_bytes < 64 {
+        return Err("tệp video tải về bị cắt cụt không hợp lệ".into());
+    }
+    Ok(())
 }
 
 /// Trả đuôi ảnh chuẩn (`png`, `jpg`, `webp`, `gif`, `bmp`) nếu `src` là `data:image/<mime>;base64,...`.

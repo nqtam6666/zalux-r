@@ -100,6 +100,31 @@ pub fn resolve_media_tool(name: &str) -> std::path::PathBuf {
             if in_bin.is_file() {
                 return in_bin;
             }
+            #[cfg(target_os = "macos")]
+            if let Some(contents_dir) = dir.parent() {
+                let res_bin = contents_dir.join("Resources").join("bin").join(&file_name);
+                if res_bin.is_file() {
+                    return res_bin;
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let cand = dir.join(&file_name);
+                if cand.is_file() {
+                    return cand;
+                }
+            }
+        }
+        // GUI `.app` khởi chạy từ Finder/Spotlight trên macOS không kế thừa PATH của shell (Homebrew/MacPorts).
+        for dir in ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin"] {
+            let cand = std::path::Path::new(dir).join(&file_name);
+            if cand.is_file() {
+                return cand;
+            }
         }
     }
     #[cfg(target_os = "windows")]
@@ -221,6 +246,8 @@ pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p{}",
                 vec![
                     "-f".into(),
                     "avfoundation".into(),
+                    "-pixel_format".into(),
+                    "nv12".into(),
                     "-framerate".into(),
                     "30".into(),
                     "-i".into(),
@@ -419,12 +446,16 @@ impl VideoCapture {
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
             let c = cmd.spawn();
             let mut c = match c {
                 Ok(c) => c,
-                Err(_) => return,
+                Err(e) => {
+                    eprintln!("[zalo-media] ffmpeg camera spawn failed: {e}");
+                    return;
+                }
             };
+            let stderr_pipe = c.stderr.take();
             let Some(mut stdout) = c.stdout.take() else {
                 let _ = c.kill();
                 let _ = c.wait();
@@ -433,6 +464,7 @@ impl VideoCapture {
             *child2.lock().unwrap() = Some(c);
             let mut parser = AnnexBParser::new();
             let mut buf = [0u8; 4096];
+            let mut total_bytes = 0usize;
             loop {
                 if stop2.load(Ordering::Relaxed) {
                     break;
@@ -440,6 +472,7 @@ impl VideoCapture {
                 match stdout.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) => {
+                        total_bytes = total_bytes.saturating_add(n);
                         for nal in parser.push(&buf[..n]) {
                             if tx.send(nal).is_err() {
                                 return;
@@ -447,6 +480,16 @@ impl VideoCapture {
                         }
                     }
                     Err(_) => break,
+                }
+            }
+            if total_bytes == 0 && !stop2.load(Ordering::Relaxed) {
+                if let Some(mut se) = stderr_pipe {
+                    let mut err_buf = String::new();
+                    let _ = se.read_to_string(&mut err_buf);
+                    let trimmed = err_buf.trim();
+                    if !trimmed.is_empty() {
+                        eprintln!("[zalo-media] ffmpeg camera exited without frames: {trimmed}");
+                    }
                 }
             }
             for nal in parser.flush() {
@@ -755,7 +798,7 @@ impl VideoCapture {
         let gop = ((fps * 3) / 2).clamp(15, 30).to_string();
         let screen_input = detect_macos_avfoundation_screen_input();
         let scale_filter = format!("scale='min({max_w},iw)':-2,format=yuv420p");
-        let c = Command::new("ffmpeg")
+        let c = Command::new(ffmpeg_executable())
             .args([
                 "-nostdin",
                 "-hide_banner",
@@ -1012,7 +1055,7 @@ pub fn parse_avfoundation_screen_index(stderr_text: &str) -> Option<String> {
 
 #[cfg(target_os = "macos")]
 fn detect_macos_avfoundation_screen_input() -> String {
-    if let Ok(out) = Command::new("ffmpeg")
+    if let Ok(out) = Command::new(ffmpeg_executable())
         .args(["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1115,7 +1158,16 @@ mod tests {
         let (mac, mac_vf) = camera_input_and_filter_args("macos", "0", 640, 480, false);
         assert_eq!(
             mac,
-            vec!["-f", "avfoundation", "-framerate", "30", "-i", "0:none"]
+            vec![
+                "-f",
+                "avfoundation",
+                "-pixel_format",
+                "nv12",
+                "-framerate",
+                "30",
+                "-i",
+                "0:none"
+            ]
         );
         assert!(mac_vf.unwrap().contains("format=yuv420p"));
     }
