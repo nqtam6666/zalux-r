@@ -3897,6 +3897,15 @@ fn merge_call_content(old: &str, new: &str) -> String {
                         |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .unwrap_or((0, 0));
+                let max_other_ts: i64 = conn
+                    .query_row(
+                        "SELECT COALESCE(MAX(ts), 0)
+                         FROM messages
+                         WHERE thread_id = ?1 AND direction = 'them' AND COALESCE(trashed, 0) = 0",
+                        rusqlite::params![thread_id],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
                 let (sql, order_desc) = match after_ts {
                     Some(_) => (
                         "SELECT id, direction, text, sender, ts, msg_type, content, msg_id, cli_msg_id, starred, reactions, COALESCE(hidden,0), COALESCE(sender_uid,'') FROM messages
@@ -4126,8 +4135,9 @@ fn merge_call_content(old: &str, new: &str) -> String {
                         if let Ok(mid_num) = raw.msg_id.parse::<i64>() {
                             if mid_num > 0 {
                                 let is_seen = max_seen_id > 0 && mid_num <= max_seen_id;
-                                let is_deliv =
-                                    is_seen || (max_deliver_id > 0 && mid_num <= max_deliver_id);
+                                let is_deliv = is_seen
+                                    || (max_deliver_id > 0 && mid_num <= max_deliver_id)
+                                    || (max_other_ts > 0 && raw.ts <= max_other_ts);
                                 row["seen"] = Value::Bool(is_seen);
                                 row["delivered"] = Value::Bool(is_deliv);
                             }

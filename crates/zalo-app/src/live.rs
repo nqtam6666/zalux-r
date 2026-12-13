@@ -1793,7 +1793,7 @@ fn dispatch_chat(core: &AppCore, me_uid: &str, v: &Value) {
                 for u in &deliv_uids {
                     core.db.upsert_msg_status(&thread, u, 0, msg_id_num, stamp);
                 }
-            } else if !core.is_group(&thread) {
+            } else {
                 core.db.upsert_msg_status(
                     &thread,
                     &thread,

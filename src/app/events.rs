@@ -1905,6 +1905,19 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
                     } else {
                         let stick = s.at_bottom || m.mine;
                         let is_mine = m.mine;
+                        let incoming_ts = m.ts;
+                        if !is_mine && incoming_ts > 0 {
+                            for prev in s.messages.iter_mut() {
+                                if prev.mine
+                                    && !prev.pending
+                                    && !prev.failed
+                                    && !prev.delivered
+                                    && prev.ts <= incoming_ts
+                                {
+                                    prev.delivered = true;
+                                }
+                            }
+                        }
                         s.messages.push(m);
                         dedupe_messages(&mut s.messages);
                         s.messages.sort_by_key(|x| x.ts);
