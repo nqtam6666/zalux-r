@@ -438,10 +438,16 @@ impl RootShell {
             return;
         }
 
-        // Gõ phím ký tự bình thường khi chưa focus ô nhập nào -> tự focus khung soạn tin & chèn ký tự đầu tiên.
+        // Gõ phím ký tự bình thường khi chưa focus ô nhập liệu nào (kể cả khi đang bôi đen văn bản
+        // chỉ-đọc trên bong bóng chat hoặc vừa bấm vào vùng trống/nút) -> tự focus khung soạn tin & chèn ký tự.
         let no_shortcut_mod =
             !ctrl_or_cmd && !event.keystroke.modifiers.alt && !event.keystroke.modifiers.function;
-        if no_shortcut_mod && window.focused(cx).is_none_or(|fh| fh == self.focus_handle) {
+        let any_editable_focused = self.composer.read(cx).is_input_focused(window, cx)
+            || self.sidebar.read(cx).is_input_focused(window, cx)
+            || self.chat.read(cx).is_input_focused(window, cx)
+            || self.picker.read(cx).is_input_focused(window, cx)
+            || self.info.read(cx).is_input_focused(window, cx);
+        if no_shortcut_mod && !any_editable_focused {
             if let Some(ch) = event
                 .keystroke
                 .key_char

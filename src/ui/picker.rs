@@ -221,6 +221,11 @@ pub struct PickerView {
 }
 
 impl PickerView {
+    /// Kiểm tra ô tìm kiếm trong bảng Sticker/Emoji/GIF có đang giữ focus hay không.
+    pub fn is_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search_input.focus_handle(cx).is_focused(window)
+    }
+
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (init_tab, init_store_view, init_lang, init_kw) = {
             let s = store.read(cx);

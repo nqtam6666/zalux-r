@@ -664,6 +664,12 @@ impl SidebarView {
         }
     }
 
+    /// Kiểm tra ô tìm kiếm trên thanh bên (hoặc tìm tin đã thu hồi) có đang giữ focus hay không.
+    pub fn is_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search_input.focus_handle(cx).is_focused(window)
+            || self.recalled_search_input.focus_handle(cx).is_focused(window)
+    }
+
     fn on_search_input_event(
         &mut self,
         state: &Entity<InputState>,

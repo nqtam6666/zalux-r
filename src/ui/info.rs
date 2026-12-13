@@ -13,9 +13,9 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AsyncApp, Context, Entity, FontWeight, Hsla,
-    KeyDownEvent, MouseButton, MouseDownEvent, SharedString, Subscription, Window, div,
-    ease_out_quint, linear_color_stop, linear_gradient, px,
+    Animation, AnimationExt, AnyElement, App, AsyncApp, Context, Entity, Focusable as _,
+    FontWeight, Hsla, KeyDownEvent, MouseButton, MouseDownEvent, SharedString, Subscription,
+    Window, div, ease_out_quint, linear_color_stop, linear_gradient, px,
 };
 use gpui_component::Sizable;
 use gpui_component::input::{Input, InputEvent, InputState};
@@ -359,6 +359,13 @@ pub struct InfoPanelView {
 }
 
 impl InfoPanelView {
+    /// Kiểm tra các ô nhập trong bảng Thông tin hội thoại (biệt danh, tên nhóm, tìm kho lưu trữ) có đang giữ focus hay không.
+    pub fn is_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.alias_input.focus_handle(cx).is_focused(window)
+            || self.group_name_input.focus_handle(cx).is_focused(window)
+            || self.archive_search_input.focus_handle(cx).is_focused(window)
+    }
+
     pub fn new(store: Entity<AppStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let lang = store.read(cx).lang();
         let alias_input = cx.new(|cx| {

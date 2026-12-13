@@ -1058,6 +1058,11 @@ impl ComposerView {
         self.draft_input.update(cx, |s, cx| s.focus(window, cx));
     }
 
+    /// Kiểm tra ô nhập tin nhắn có đang giữ focus hay không.
+    pub fn is_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.draft_input.focus_handle(cx).is_focused(window)
+    }
+
     fn refresh_sticker_suggestions(
         &mut self,
         draft: &str,

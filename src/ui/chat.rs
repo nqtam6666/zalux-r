@@ -328,6 +328,11 @@ impl ChatPaneView {
         thread_switched
     }
 
+    /// Kiểm tra ô tìm kiếm trong hội thoại có đang giữ focus hay không.
+    pub fn is_input_focused(&self, window: &Window, cx: &App) -> bool {
+        self.chat_search_input.focus_handle(cx).is_focused(window)
+    }
+
     /// Dựng toàn bộ khung hội thoại, nhận khe `composer` và khe `picker` nổi phía trên composer.
     pub fn render_pane(
         &mut self,
