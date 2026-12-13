@@ -2675,12 +2675,12 @@ fn render_tick(m: &api::Message, idx: usize, pal: Palette, lang: Lang) -> AnyEle
             },
         )
     } else if m.delivered {
-        // 1 dấu tick rõ = Đã nhận (khác biệt rõ với 2 tick Đã xem).
+        // 2 dấu tick xám = Đã nhận (phân biệt rõ với 1 tick Đã gửi và 2 tick xanh Đã xem).
         icon(
-            IconKind::Check,
-            12.0,
+            IconKind::CheckDouble,
+            12.5,
             if pal.is_dark {
-                hexa(0xf0f5ff, 0.85)
+                hexa(0xf0f5ff, 0.78)
             } else {
                 pal.muted
             },
