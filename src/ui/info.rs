@@ -3762,6 +3762,23 @@ pub fn clear_person_cache() {
     }
 }
 
+pub fn invalidate_person_cache(uid: &str) {
+    let uid = uid.trim();
+    if uid.is_empty() {
+        return;
+    }
+    if let Some(c) = PERSON_CACHE.get() {
+        if let Ok(mut g) = c.lock() {
+            g.remove(uid);
+        }
+    }
+    if let Some(inf) = PERSON_INFLIGHT.get() {
+        if let Ok(mut g) = inf.lock() {
+            g.remove(uid);
+        }
+    }
+}
+
 fn ensure_person_extra(store: &Entity<AppStore>, uid: &str, is_self: bool, cx: &mut App) -> CachedPersonExtra {
     if is_self || uid.trim().is_empty() {
         return CachedPersonExtra::default();
@@ -3945,11 +3962,26 @@ pub fn render_person_card(
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
-    let (lang, pal, me_uid, me, thread_match, friend_match, all_threads) = {
+    let (
+        lang,
+        pal,
+        me_uid,
+        me,
+        thread_match,
+        friend_match,
+        has_incoming_req,
+        has_sent_req,
+        all_threads,
+    ) = {
         let s = store.read(cx);
         let me_uid = current_uid(s);
         let tm = s.threads.iter().find(|t| t.id == person.uid && !t.group).cloned();
         let fm = s.friends.iter().find(|f| f.uid == person.uid).cloned();
+        let inc = s
+            .incoming_reqs
+            .iter()
+            .any(|r| r.incoming && r.uid == person.uid);
+        let sent = s.sent_reqs.iter().any(|r| r.uid == person.uid);
         (
             s.lang(),
             palette(&s.shell_settings.theme),
@@ -3957,6 +3989,8 @@ pub fn render_person_card(
             s.me.clone(),
             tm,
             fm,
+            inc,
+            sent,
             s.threads.clone(),
         )
     };
@@ -4701,28 +4735,122 @@ pub fn render_person_card(
                     );
                 },
             );
-            if !is_friend {
-                // 4 nút -> lưới 2×2 cân đối tuyệt đối (`.pc-actions.four-col` trên `main`)
-                let st_fr = store.clone();
-                let uid_fr = person.uid.clone();
-                let nm_fr = display.clone();
-                let add_btn = card_icon_btn(
-                    "pc-act-addfr",
-                    IconKind::UserPlus,
-                    t(lang, "Kết bạn", "Add friend"),
-                    CardBtnStyle::AccentSoft,
+            if !is_friend && has_incoming_req {
+                let st_acc = store.clone();
+                let uid_acc = person.uid.clone();
+                let nm_acc = display.clone();
+                let accept_btn = card_icon_btn(
+                    "pc-act-accept-fr",
+                    IconKind::Check,
+                    t(lang, "Chấp nhận", "Accept"),
+                    CardBtnStyle::Primary,
                     pal,
                     move |_, cx| {
-                        social_actions::send_friend_req_now(
-                            st_fr.clone(),
-                            uid_fr.clone(),
-                            nm_fr.clone(),
-                            t(lang, "Xin chào, mình muốn kết bạn!", "Hi, I'd like to connect!")
-                                .to_string(),
+                        social_actions::accept_friend_now(
+                            st_acc.clone(),
+                            uid_acc.clone(),
+                            nm_acc.clone(),
                             cx,
                         );
                     },
                 );
+                let st_rej = store.clone();
+                let uid_rej = person.uid.clone();
+                let decline_btn = card_icon_btn(
+                    "pc-act-reject-fr",
+                    IconKind::Close,
+                    t(lang, "Từ chối", "Decline"),
+                    CardBtnStyle::Ghost,
+                    pal,
+                    move |_, cx| {
+                        social_actions::reject_friend_now(st_rej.clone(), uid_rej.clone(), cx);
+                    },
+                );
+                scroll = scroll
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(12.0))
+                            .py(px(10.0))
+                            .rounded(px(12.0))
+                            .bg(pal.accent_soft)
+                            .border_1()
+                            .border_color(pal.border)
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.accent_fg)
+                                    .child(icon(IconKind::UserPlus, 14.0, pal.accent_fg))
+                                    .child(t(
+                                        lang,
+                                        "Đã gửi cho bạn lời mời kết bạn",
+                                        "Sent you a friend request",
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .child(decline_btn)
+                                    .child(accept_btn),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(msg_btn)
+                            .child(voice_btn)
+                            .child(video_btn),
+                    );
+            } else if !is_friend {
+                // 4 nút -> lưới 2×2 cân đối tuyệt đối (`.pc-actions.four-col` trên `main`)
+                let friend_btn = if has_sent_req {
+                    let st_wd = store.clone();
+                    let uid_wd = person.uid.clone();
+                    card_icon_btn(
+                        "pc-act-withdraw-fr",
+                        IconKind::Close,
+                        t(lang, "Thu hồi lời mời", "Withdraw request"),
+                        CardBtnStyle::Ghost,
+                        pal,
+                        move |_, cx| {
+                            social_actions::undo_friend_req_now(st_wd.clone(), uid_wd.clone(), cx);
+                        },
+                    )
+                } else {
+                    let st_fr = store.clone();
+                    let uid_fr = person.uid.clone();
+                    let nm_fr = display.clone();
+                    card_icon_btn(
+                        "pc-act-addfr",
+                        IconKind::UserPlus,
+                        t(lang, "Kết bạn", "Add friend"),
+                        CardBtnStyle::AccentSoft,
+                        pal,
+                        move |_, cx| {
+                            social_actions::send_friend_req_now(
+                                st_fr.clone(),
+                                uid_fr.clone(),
+                                nm_fr.clone(),
+                                t(lang, "Xin chào, mình muốn kết bạn!", "Hi, I'd like to connect!")
+                                    .to_string(),
+                                cx,
+                            );
+                        },
+                    )
+                };
                 scroll = scroll.child(
                     div()
                         .w_full()
@@ -4736,7 +4864,7 @@ pub fn render_person_card(
                                 .items_center()
                                 .gap(px(8.0))
                                 .child(msg_btn)
-                                .child(add_btn),
+                                .child(friend_btn),
                         )
                         .child(
                             div()

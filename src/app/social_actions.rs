@@ -1011,7 +1011,7 @@ pub fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
     }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let res = spawn_bg(async move {
-            let friends = api::friends_list().await;
+            let friends = api::friends_list_refresh(true).await;
             let (inc, sent) = tokio::join!(
                 api::friend_requests_incoming(),
                 api::friend_requests_sent()
@@ -1025,6 +1025,15 @@ pub fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
                     return;
                 }
                 if let Ok(list) = friends {
+                    if !list.is_empty() {
+                        let friend_ids: std::collections::HashSet<&str> =
+                            list.iter().map(|f| f.uid.as_str()).collect();
+                        for th in &mut s.threads {
+                            if !th.group && !th.oa && !th.cloud {
+                                th.is_friend = friend_ids.contains(th.id.as_str());
+                            }
+                        }
+                    }
                     s.friends = list;
                 }
                 if let Ok(list) = inc {
@@ -1064,6 +1073,13 @@ pub fn accept_friend_now(store: Entity<AppStore>, uid: String, name: String, cx:
                         .map(|r| r.avatar.clone())
                         .unwrap_or_default();
                     s.incoming_reqs.retain(|r| r.uid != uid);
+                    s.sent_reqs.retain(|r| r.uid != uid);
+                    for th in &mut s.threads {
+                        if !th.group && !th.oa && !th.cloud && th.id == uid {
+                            th.is_friend = true;
+                        }
+                    }
+                    crate::ui::info::invalidate_person_cache(&uid);
                     if !s.friends.iter().any(|f| f.uid == uid) {
                         s.friends.push(api::FriendItem {
                             uid: uid.clone(),
@@ -1085,20 +1101,44 @@ pub fn accept_friend_now(store: Entity<AppStore>, uid: String, name: String, cx:
                 if !valid {
                     return;
                 }
-                let st = store.clone();
-                cx.update(|cx| load_contacts_now(st, cx));
-                refresh_threads_async(store.clone(), cx).await;
-                let _ = spawn_bg(async move {
-                    tokio::time::sleep(Duration::from_millis(700)).await;
+                // Chỉ gọi `/getfriends` cưỡng bức 1 lần duy nhất để làm mới cache rồi nạp lại threads
+                // từ cache ấm đó — tránh bắn 3 request `/getfriends` liên tiếp gây HTTP 429.
+                let res_sync = spawn_bg(async move {
+                    let friends = api::friends_list_refresh(true).await;
+                    let (inc, sent) = tokio::join!(
+                        api::friend_requests_incoming(),
+                        api::friend_requests_sent()
+                    );
+                    (friends, inc, sent)
                 })
                 .await;
-                let st2 = store.clone();
-                cx.update(|cx| {
-                    let s = st2.read(cx);
-                    if s.logged_in && s.session_gen == sess_gen {
-                        refresh_friends_silent(st2, cx);
-                    }
-                });
+                if let Ok((friends, inc, sent)) = res_sync {
+                    store.update(cx, |s, cx| {
+                        if !s.logged_in || s.session_gen != sess_gen {
+                            return;
+                        }
+                        if let Ok(list) = friends {
+                            if !list.is_empty() {
+                                let friend_ids: std::collections::HashSet<&str> =
+                                    list.iter().map(|f| f.uid.as_str()).collect();
+                                for th in &mut s.threads {
+                                    if !th.group && !th.oa && !th.cloud {
+                                        th.is_friend = friend_ids.contains(th.id.as_str());
+                                    }
+                                }
+                            }
+                            s.friends = list;
+                        }
+                        if let Ok(list) = inc {
+                            s.incoming_reqs = list;
+                        }
+                        if let Ok(list) = sent {
+                            s.sent_reqs = list;
+                        }
+                        cx.notify();
+                    });
+                }
+                refresh_threads_async(store.clone(), cx).await;
             }
             Ok(Err(e)) => toast_async_if_sess(&store, sess_gen, e, true, cx),
             Err(e) => toast_async_if_sess(&store, sess_gen, e.to_string(), true, cx),
@@ -1201,10 +1241,25 @@ pub fn send_friend_req_now(
         return;
     }
     cx.spawn(async move |cx: &mut AsyncApp| {
-        let res = spawn_bg(async move { api::send_friend_request(&uid, &msg).await }).await;
+        let uid_bg = uid.clone();
+        let res = spawn_bg(async move { api::send_friend_request(&uid_bg, &msg).await }).await;
         match res {
             Ok(Ok(())) => {
                 let lang = lang_of(&store, cx);
+                store.update(cx, |s, cx| {
+                    if !s.logged_in || s.session_gen != sess_gen {
+                        return;
+                    }
+                    if !s.sent_reqs.iter().any(|r| r.uid == uid) {
+                        s.sent_reqs.push(api::FriendRequest {
+                            uid: uid.clone(),
+                            name: name.clone(),
+                            incoming: false,
+                            ..Default::default()
+                        });
+                        cx.notify();
+                    }
+                });
                 let text = if lang.is_en() {
                     format!("Sent friend request to {name}")
                 } else {
@@ -1244,6 +1299,12 @@ pub fn remove_friend_now(store: Entity<AppStore>, uid: String, name: String, cx:
                         return;
                     }
                     s.friends.retain(|f| f.uid != uid);
+                    for th in &mut s.threads {
+                        if !th.group && !th.oa && !th.cloud && th.id == uid {
+                            th.is_friend = false;
+                        }
+                    }
+                    crate::ui::info::invalidate_person_cache(&uid);
                     let text = if s.lang().is_en() {
                         format!("Unfriended {name}")
                     } else {

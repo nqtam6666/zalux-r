@@ -448,6 +448,141 @@ impl ChatPaneView {
             None
         };
 
+        // 3b. Thanh lời mời kết bạn đến trong khung chat 1-1 (Chấp nhận / Từ chối nhanh)
+        let incoming_friend_bar = if !is_group && !is_oa && !is_cloud {
+            let incoming_req = {
+                let s = self.store.read(cx);
+                let already_friend = s.friends.iter().any(|f| f.uid == tid);
+                if already_friend {
+                    None
+                } else {
+                    s.incoming_reqs
+                        .iter()
+                        .find(|r| r.incoming && r.uid == tid)
+                        .cloned()
+                }
+            };
+            incoming_req.map(|req| {
+                let req_name = if !req.name.trim().is_empty() {
+                    req.name.trim().to_string()
+                } else {
+                    active_thread
+                        .as_ref()
+                        .map(|th| th.name.clone())
+                        .unwrap_or_else(|| tid.clone())
+                };
+                let title_text = if lang.is_en() {
+                    format!("{req_name} sent you a friend request")
+                } else {
+                    format!("{req_name} đã gửi cho bạn lời mời kết bạn")
+                };
+                let note = req.msg.trim().to_string();
+                let st_acc = self.store.clone();
+                let uid_acc = tid.clone();
+                let nm_acc = req_name.clone();
+                let st_rej = self.store.clone();
+                let uid_rej = tid.clone();
+                div()
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(8.0))
+                    .bg(pal.accent_soft)
+                    .border_b_1()
+                    .border_color(pal.border)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(icon(IconKind::UserPlus, 16.0, pal.accent_fg))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(pal.text)
+                                            .truncate()
+                                            .child(title_text),
+                                    )
+                                    .when(!note.is_empty(), |el| {
+                                        el.child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .text_color(pal.muted)
+                                                .truncate()
+                                                .child(note),
+                                        )
+                                    }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("chat-friend-req-decline")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.bg)
+                                    .border_1()
+                                    .border_color(pal.border)
+                                    .hover(|s| s.bg(pal.bg2))
+                                    .cursor_pointer()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pal.text)
+                                    .on_click(move |_, _, cx| {
+                                        social_actions::reject_friend_now(
+                                            st_rej.clone(),
+                                            uid_rej.clone(),
+                                            cx,
+                                        );
+                                    })
+                                    .child(t(lang, "Từ chối", "Decline")),
+                            )
+                            .child(
+                                div()
+                                    .id("chat-friend-req-accept")
+                                    .px(px(12.0))
+                                    .py(px(5.0))
+                                    .rounded(px(8.0))
+                                    .bg(pal.accent)
+                                    .hover(|s| s.opacity(0.9))
+                                    .cursor_pointer()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(gpui::white())
+                                    .on_click(move |_, _, cx| {
+                                        social_actions::accept_friend_now(
+                                            st_acc.clone(),
+                                            uid_acc.clone(),
+                                            nm_acc.clone(),
+                                            cx,
+                                        );
+                                    })
+                                    .child(t(lang, "Chấp nhận", "Accept")),
+                            ),
+                    )
+            })
+        } else {
+            None
+        };
+
         // 4. Thanh tin ghim (1 dòng gọn + dropdown nổi phủ trên stream_stage, KHÔNG đẩy khung chat)
         let (pinned_bar, pinned_dropdown) = if !pinned.is_empty() && !pinned_hidden {
             let (bar, drop) = self.render_pinned_bar(&pinned, pinned_index, lang, pal, cx);
@@ -1038,6 +1173,7 @@ impl ChatPaneView {
             })
             .child(header)
             .when_some(search_bar, |el, bar| el.child(bar))
+            .when_some(incoming_friend_bar, |el, bar| el.child(bar))
             .when_some(pinned_bar, |el, bar| el.child(bar))
             .child(stream_stage)
             .child(bottom_bar);

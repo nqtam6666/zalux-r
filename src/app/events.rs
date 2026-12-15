@@ -199,6 +199,7 @@ pub fn boot_session(store: Entity<AppStore>, cx: &mut App) {
                     load_emoji(store.clone(), cx);
                     load_me(store.clone(), cx);
                     chat_actions::load_threads(store.clone(), cx);
+                    refresh_friend_requests_silent(store.clone(), cx);
                 }
             });
             // Bảo trì lưu trữ & tối ưu DB âm thầm 1 lần sau khi UI đã khởi động xong (3s).
@@ -1005,6 +1006,7 @@ fn handle_qr_done(store: &Entity<AppStore>, payload: Value, cx: &mut App) {
     load_emoji(store.clone(), cx);
     load_me(store.clone(), cx);
     chat_actions::load_threads(store.clone(), cx);
+    refresh_friend_requests_silent(store.clone(), cx);
     let store_saved = store.clone();
     cx.spawn(async move |cx: &mut AsyncApp| {
         chat_actions::hydrate_saved_files_async(store_saved, cx).await;
@@ -1676,7 +1678,55 @@ fn sync_check_now(store: Entity<AppStore>, cx: &mut App) {
     .detach();
 }
 
+/// Chỉ nạp danh sách lời mời kết bạn đến/đã gửi lúc khởi động, KHÔNG gọi trùng `/getfriends`
+/// với `load_threads` để tránh HTTP 429 Too Many Requests từ máy chủ Zalo.
+fn refresh_friend_requests_silent(store: Entity<AppStore>, cx: &mut App) {
+    let (logged_in, sess_gen) = {
+        let s = store.read(cx);
+        (s.logged_in, s.session_gen)
+    };
+    if !logged_in {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let Ok((inc_res, sent_res)) = spawn_bg(async move {
+            tokio::join!(
+                api::friend_requests_incoming(),
+                api::friend_requests_sent()
+            )
+        })
+        .await
+        else {
+            return;
+        };
+        store.update(cx, |s, cx| {
+            if !s.logged_in || s.session_gen != sess_gen {
+                return;
+            }
+            if let Ok(list) = inc_res {
+                s.incoming_reqs = list;
+            }
+            if let Ok(list) = sent_res {
+                s.sent_reqs = list;
+            }
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
 fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
+    static LAST_FORCE_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+    let now = now_ms();
+    let prev = LAST_FORCE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    let force = now.saturating_sub(prev) >= 5_000;
+    if force {
+        LAST_FORCE_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+    }
+    refresh_friends_silent_with_force(store, force, cx);
+}
+
+fn refresh_friends_silent_with_force(store: Entity<AppStore>, force: bool, cx: &mut App) {
     let (logged_in, sess_gen) = {
         let s = store.read(cx);
         (s.logged_in, s.session_gen)
@@ -1687,7 +1737,7 @@ fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
     cx.spawn(async move |cx: &mut AsyncApp| {
         let Ok((friends_res, inc_res, sent_res)) = spawn_bg(async move {
             tokio::join!(
-                api::friends_list(),
+                api::friends_list_refresh(force),
                 api::friend_requests_incoming(),
                 api::friend_requests_sent()
             )
@@ -1701,6 +1751,15 @@ fn refresh_friends_silent(store: Entity<AppStore>, cx: &mut App) {
                 return;
             }
             if let Ok(list) = friends_res {
+                if !list.is_empty() {
+                    let friend_ids: std::collections::HashSet<&str> =
+                        list.iter().map(|f| f.uid.as_str()).collect();
+                    for th in &mut s.threads {
+                        if !th.group && !th.oa && !th.cloud {
+                            th.is_friend = friend_ids.contains(th.id.as_str());
+                        }
+                    }
+                }
                 s.friends = list;
             }
             if let Ok(list) = inc_res {
