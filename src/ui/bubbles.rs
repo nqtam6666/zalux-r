@@ -3292,6 +3292,7 @@ fn render_recalled_bubble(
                     (max_inner_w - 16.0).max(140.0),
                     pal.text2,
                     pal,
+                    hash_u64(&key),
                     cx,
                 ));
                 has_body = true;
@@ -7290,17 +7291,24 @@ fn push_inline_parts_into_row(
                                         prev_sp = false;
                                     }
                                 }
-                                for chunk in collapsed.split_inclusive(' ') {
-                                    row = row.child(
-                                        div()
-                                            .max_w_full()
-                                            .min_w(px(0.0))
-                                            .text_color(color)
-                                            .text_size(px(font_px))
-                                            .line_height(line_h)
-                                            .child(chunk.to_string()),
-                                    );
-                                }
+                                let fit_w = estimate_inline_run_px(&collapsed, font_px, 420.0);
+                                let tv_id = ElementId::Name(SharedString::from(format!(
+                                    "bub-inl-{seed:x}-{line_idx}-{}",
+                                    *tok_idx
+                                )));
+                                row = row.child(
+                                    div()
+                                        .w(px(fit_w))
+                                        .max_w_full()
+                                        .min_w(px(0.0))
+                                        .child(
+                                            TextView::html(tv_id, escape_html_plain(&collapsed))
+                                                .selectable(true)
+                                                .text_size(px(font_px))
+                                                .line_height(line_h)
+                                                .text_color(color),
+                                        ),
+                                );
                             }
                         }
                         TextLinkPart::Url(url) => {
@@ -7366,6 +7374,7 @@ fn render_bubble_rich_text(
     max_inner_w: f32,
     color: Hsla,
     pal: Palette,
+    seed_salt: u64,
     cx: &mut App,
 ) -> AnyElement {
     // Tin chỉ gồm 1..=3 emoji/emoticon → phóng to sắc nét 38px.
@@ -7379,9 +7388,59 @@ fn render_bubble_rich_text(
         return row.into_any_element();
     }
 
-    let seed = hash_u64(text);
+    let seed = hash_u64(text) ^ seed_salt;
     let emoji_px = (font_px * 1.24).round().clamp(16.0, 24.0);
     let line_h = px((font_px * 1.35).round());
+
+    // Nhánh chuẩn cho mọi tin không chứa sprite emoji Zalo (bao gồm tin nhiều dòng & tin có URL):
+    // render trọn gói qua 1 `TextView::html(...).selectable(true)` để bôi đen xuyên nhiều dòng & copy cả URL.
+    let has_inline_emoji = api::tokenize_emoji(text)
+        .iter()
+        .any(|p| matches!(p, api::EmojiPart::Emoji { .. }));
+    if !has_inline_emoji {
+        let mut html = String::with_capacity(text.len() + 32);
+        for (li, line) in text.split('\n').enumerate() {
+            if li > 0 {
+                html.push_str("<br>");
+            }
+            for piece in split_urls(line) {
+                match piece {
+                    TextLinkPart::Plain(plain) => html.push_str(&escape_html_plain(plain)),
+                    TextLinkPart::Url(url) => {
+                        let esc = escape_html_plain(url);
+                        html.push_str("<a href=\"");
+                        html.push_str(&esc);
+                        html.push_str("\">");
+                        html.push_str(&esc);
+                        html.push_str("</a>");
+                    }
+                }
+            }
+        }
+        let fit_w = text
+            .split('\n')
+            .map(|line| estimate_plain_line_px(line, font_px, max_inner_w))
+            .fold(44.0f32, f32::max);
+        let tv_id = ElementId::Name(SharedString::from(format!("bub-tv-{seed:x}")));
+        return div()
+            .w(px(fit_w))
+            .max_w(px(max_inner_w))
+            .min_w(px(0.0))
+            .child(
+                TextView::html(tv_id, html)
+                    .selectable(true)
+                    .text_size(px(font_px))
+                    .line_height(line_h)
+                    .text_color(color)
+                    .on_link_click(|href, _ev, _win, _cx| {
+                        let target = href.as_ref();
+                        if target.starts_with("http://") || target.starts_with("https://") {
+                            crate::app::open_external(target);
+                        }
+                    }),
+            )
+            .into_any_element();
+    }
 
     let mut col = div()
         .max_w(px(max_inner_w))
@@ -7538,7 +7597,16 @@ fn render_mention_rich_text(
         .any(|s| matches!(s, MentionSegment::Mention { .. }));
 
     if !has_mention {
-        return render_bubble_rich_text(store, text, font_px, max_inner_w, color, pal, cx);
+        return render_bubble_rich_text(
+            store,
+            text,
+            font_px,
+            max_inner_w,
+            color,
+            pal,
+            msg_idx as u64 * 131,
+            cx,
+        );
     }
 
     apply_aliases_to_mention_segments(store.read(cx), &mut segs, member_index);
