@@ -5731,6 +5731,15 @@ fn render_thread_row(
     } else {
         pal.text
     };
+    let display_name = if !thread.group && !thread.oa && !thread.cloud {
+        store
+            .read(cx)
+            .alias_of(&thread.id, "")
+            .map(str::to_string)
+            .unwrap_or_else(|| thread.name.clone())
+    } else {
+        thread.name.clone()
+    };
     let mut name_row = div()
         .w_full()
         .flex()
@@ -5748,7 +5757,7 @@ fn render_thread_row(
                 })
                 .text_color(name_color)
                 .truncate()
-                .child(thread.name.clone()),
+                .child(display_name),
         );
 
     if thread.oa {

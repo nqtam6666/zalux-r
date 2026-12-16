@@ -2577,6 +2577,36 @@ pub fn handle_chat_event(store: &Entity<AppStore>, payload: Value, cx: &mut App)
     }
 }
 
+fn preview_text_with_aliases(
+    m: &api::Message,
+    aliases: &std::collections::HashMap<String, String>,
+) -> String {
+    let base = api::preview_text(m);
+    if !m.mentions.is_empty() && !aliases.is_empty() && base == m.text.trim() {
+        let segs = crate::ui::common::split_mentions(&m.text, &m.mentions, &[]);
+        let mut out = String::with_capacity(m.text.len() + 16);
+        for seg in segs {
+            match seg {
+                crate::ui::common::MentionSegment::Text(t) => out.push_str(&t),
+                crate::ui::common::MentionSegment::Mention { text, uid, is_all } => {
+                    if !is_all {
+                        if let Some(al) = aliases.get(&uid).map(|v| v.trim()).filter(|v| !v.is_empty())
+                        {
+                            out.push('@');
+                            out.push_str(al);
+                            continue;
+                        }
+                    }
+                    out.push_str(&text);
+                }
+            }
+        }
+        out.trim().to_string()
+    } else {
+        base
+    }
+}
+
 pub fn update_thread_from_message(
     store: &Entity<AppStore>,
     tid: &str,
@@ -2598,6 +2628,14 @@ pub fn update_thread_from_message(
         } else {
             s.account.trim().to_string()
         };
+        let resolved_sender = if m.mine {
+            String::new()
+        } else {
+            s.alias_of(&m.sender_uid, "")
+                .map(str::to_string)
+                .unwrap_or_else(|| m.sender.clone())
+        };
+        let preview_text = preview_text_with_aliases(m, &s.user_aliases);
         for t in s.threads.iter_mut() {
             if t.id == tid {
                 found = true;
@@ -2608,13 +2646,9 @@ pub fn update_thread_from_message(
                 is_latest = m.ts >= t.last_ts;
                 if is_latest {
                     t.last_ts = m.ts;
-                    t.last = api::preview_text(m);
+                    t.last = preview_text.clone();
                     t.last_mine = m.mine;
-                    t.last_sender = if m.mine {
-                        String::new()
-                    } else {
-                        m.sender.clone()
-                    };
+                    t.last_sender = resolved_sender.clone();
                     // Có tin nhắn mới hơn -> xoá dòng thả tim cũ để tim đã qua không bị hiện lại.
                     t.last_reaction = None;
                 }
@@ -3424,6 +3458,25 @@ mod notification_sender_tests {
         assert_eq!(
             resolve_notification_sender_name(&threads, &friends, "9999", "9999", "Khách lạ", false),
             "Khách lạ"
+        );
+    }
+
+    #[test]
+    fn sidebar_preview_replaces_direct_mention_with_alias() {
+        let mut aliases = std::collections::HashMap::new();
+        aliases.insert("2001".to_string(), "Thịnh Võ - Dev".to_string());
+        let msg = crate::api::Message {
+            text: "@Thịnh Võ xem giúp mình".to_string(),
+            mentions: vec![crate::api::MentionSpan {
+                uid: "2001".to_string(),
+                pos: 0,
+                len: 9,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            super::preview_text_with_aliases(&msg, &aliases),
+            "@Thịnh Võ - Dev xem giúp mình"
         );
     }
 }
